@@ -16,7 +16,7 @@
     "@mantine/hooks": "^9.7.1",
     "@mantine/modals": "^9.7.1",
     "@mantine/notifications": "^9.7.1",
-    "@tauri-apps/api": "^1.6.0",
+    "@tauri-apps/api": "^2.12.2",
     "fuse.js": "^7.5.0",
     "motion": "^14.1.0",
     "react": "^19.3.0",
@@ -26,7 +26,7 @@
   "devDependencies": {
     "@eslint-react/eslint-plugin": "^5",
     "@eslint/js": "^10.0.1",
-    "@tauri-apps/cli": "^1.6.3",
+    "@tauri-apps/cli": "^2.12.1",
     "@vitejs/plugin-react": "^6.1.2",
     "eslint": "^10.12.0",
     "eslint-plugin-react-hooks": "^7.1.1",
