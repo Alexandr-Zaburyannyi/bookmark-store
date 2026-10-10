@@ -13,7 +13,7 @@ import {
 import { modals } from '@mantine/modals';
 import { memo, useMemo, useState } from 'react';
 import useBookmarkStore from '../store/store';
-import { AnimatePresence, motion } from 'framer-motion';
+import { AnimatePresence, motion } from 'motion/react';
 import { cardMotionStyle } from '../config/config';
 import {
   bookmarkStatus,

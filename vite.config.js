@@ -1,9 +1,8 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
-import MillionLint from '@million/lint';
 
 export default defineConfig(async () => ({
-  plugins: [react(), MillionLint.vite()],
+  plugins: [react()],
 
   clearScreen: false,
 
