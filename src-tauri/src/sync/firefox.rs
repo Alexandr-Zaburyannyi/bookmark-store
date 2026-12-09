@@ -2,19 +2,33 @@ use super::Entry;
 use rusqlite::{Connection, Result as SqliteResult};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+static SCRATCH_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Sets where Firefox's database is copied before it is read. This is the app's own data
+/// directory, not the shared temp dir, where another local user could plant files under the
+/// predictable copy names.
+pub fn set_scratch_dir(path: PathBuf) {
+    SCRATCH_DIR
+        .set(path)
+        .expect("set_scratch_dir called more than once");
+}
 
 const TREE_QUERY: &str = "
-WITH RECURSIVE tree(id, path) AS (
+WITH RECURSIVE tree(id, path, folder_ids) AS (
   SELECT id, CASE guid WHEN 'menu________'  THEN 'Bookmarks Menu'
                        WHEN 'toolbar_____'  THEN 'Bookmarks Toolbar'
                        WHEN 'unfiled_____'  THEN 'Other Bookmarks'
-                       WHEN 'mobile______'  THEN 'Mobile Bookmarks' END
+                       WHEN 'mobile______'  THEN 'Mobile Bookmarks' END, ''
   FROM moz_bookmarks WHERE parent = 1 AND guid <> 'tags________'
   UNION ALL
-  SELECT b.id, tree.path || '/' || b.title
+  SELECT b.id, tree.path || '/' || b.title,
+         CASE tree.folder_ids WHEN '' THEN b.guid ELSE tree.folder_ids || ',' || b.guid END
   FROM moz_bookmarks b JOIN tree ON b.parent = tree.id WHERE b.type = 2
 )
-SELECT b.guid, COALESCE(NULLIF(b.title, ''), p.title, p.url), p.url, tree.path, b.dateAdded
+SELECT b.guid, COALESCE(NULLIF(b.title, ''), p.title, p.url), p.url, tree.path, b.dateAdded,
+       tree.folder_ids
 FROM moz_bookmarks b
 JOIN moz_places p ON p.id = b.fk
 JOIN tree ON b.parent = tree.id
@@ -41,11 +55,17 @@ impl TempCopy {
 }
 
 fn copy_to_temp(path: &Path, source_id: i64) -> std::io::Result<TempCopy> {
-    let dir = std::env::temp_dir().join("bookmark-store");
-    fs::create_dir_all(&dir)?;
+    let dir = SCRATCH_DIR
+        .get()
+        .ok_or_else(|| std::io::Error::other("scratch directory is not set"))?;
+    fs::create_dir_all(dir)?;
 
     let db_path = dir.join(format!("places-{source_id}.sqlite"));
     let wal_path = dir.join(format!("places-{source_id}.sqlite-wal"));
+
+    // Clear what an interrupted run left behind, so the copy is written to a fresh file.
+    let _ = fs::remove_file(&db_path);
+    let _ = fs::remove_file(&wal_path);
 
     fs::copy(path, &db_path)?;
 
@@ -70,11 +90,17 @@ pub(super) fn query_entries(conn: &Connection) -> SqliteResult<Vec<Entry>> {
     let entries = stmt
         .query_map([], |row| {
             let date_added: Option<i64> = row.get(4)?;
+            let folder_ids: String = row.get(5)?;
             Ok(Entry {
                 external_id: row.get(0)?,
                 title: row.get(1)?,
                 url: row.get(2)?,
                 folder_path: row.get(3)?,
+                folder_ids: folder_ids
+                    .split(',')
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+                    .collect(),
                 added_at: date_added.and_then(firefox_time_to_unix_ms),
             })
         })?
@@ -145,6 +171,7 @@ mod tests {
         assert_eq!(entries[0].title, "Rust");
         assert_eq!(entries[0].url, "https://rust-lang.org");
         assert_eq!(entries[0].folder_path, "Bookmarks Toolbar/Dev");
+        assert_eq!(entries[0].folder_ids, vec!["folder1_____".to_string()]);
     }
 
     #[test]

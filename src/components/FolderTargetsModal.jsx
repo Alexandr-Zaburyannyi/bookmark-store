@@ -1,16 +1,16 @@
-/** @format */
 import { Button, Checkbox, Modal, Stack, Text, Tooltip } from '@mantine/core';
 import { memo, useEffect, useState } from 'react';
 import useBookmarkStore from '../store/store';
 import { loadSources, setFolderTargets } from '../services/bookmarkServices';
 
-const TargetsForm = ({ folder, onClose }) => {
+export const TargetsForm = ({
+  initialSourceIds,
+  description,
+  onSave,
+  onClose,
+}) => {
   const sources = useBookmarkStore((state) => state.sources);
-  const [selected, setSelected] = useState(() =>
-    folder.targets
-      .filter((target) => target.state === 'active')
-      .map((target) => String(target.sourceId))
-  );
+  const [selected, setSelected] = useState(() => initialSourceIds.map(String));
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -19,7 +19,7 @@ const TargetsForm = ({ folder, onClose }) => {
 
   const handleSave = async () => {
     setSaving(true);
-    const ok = await setFolderTargets(folder.id, selected.map(Number));
+    const ok = await onSave(selected.map(Number));
     setSaving(false);
     if (ok) {
       onClose();
@@ -32,8 +32,7 @@ const TargetsForm = ({ folder, onClose }) => {
         size='sm'
         c='dimmed'
       >
-        Choose which browser profiles should receive this folder. Nothing is
-        written to a browser until a later sync.
+        {description}
       </Text>
       <Checkbox.Group
         value={selected}
@@ -78,7 +77,11 @@ const FolderTargetsModal = ({ folder, onClose }) => (
     {folder && (
       <TargetsForm
         key={folder.id}
-        folder={folder}
+        initialSourceIds={folder.targets
+          .filter((target) => target.state === 'active')
+          .map((target) => target.sourceId)}
+        description='Choose which browser profiles should receive this folder. Nothing is written to a browser until a later sync.'
+        onSave={(sourceIds) => setFolderTargets(folder.id, sourceIds)}
         onClose={onClose}
       />
     )}

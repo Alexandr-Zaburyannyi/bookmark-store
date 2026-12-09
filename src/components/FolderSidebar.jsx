@@ -1,18 +1,20 @@
-/** @format */
 import {
   ActionIcon,
   Badge,
+  Box,
   Button,
   Group,
   Menu,
   NavLink,
+  ScrollArea,
   Stack,
   Text,
 } from '@mantine/core';
+import { useDisclosure } from '@mantine/hooks';
 import { modals } from '@mantine/modals';
-import { memo, useCallback, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import useBookmarkStore from '../store/store';
-import { buildFolderTree } from '../helpers/helpers';
+import { buildFolderTree, subtreeCounts } from '../helpers/helpers';
 import {
   createFolder,
   deleteFolder,
@@ -20,6 +22,7 @@ import {
 } from '../services/bookmarkServices';
 import FolderNameModal from './FolderNameModal';
 import FolderTargetsModal from './FolderTargetsModal';
+import LibraryTargetsModal from './LibraryTargetsModal';
 
 const confirmDeleteFolder = (folder) => {
   modals.openConfirmModal({
@@ -28,7 +31,8 @@ const confirmDeleteFolder = (folder) => {
     children: (
       <Text size='sm'>
         Delete &quot;{folder.name}&quot;? Its bookmarks move to Unfiled, and any
-        subfolders are deleted too.
+        subfolders are deleted too. Folders in your browsers are not touched,
+        and sync won&apos;t bring this one back.
       </Text>
     ),
     labels: { confirm: 'Delete', cancel: 'Cancel' },
@@ -52,32 +56,68 @@ const publishedTo = (folder, browsersBySource) => {
 const FolderNode = ({
   folder,
   selectedFolder,
+  openFolders,
+  counts,
   onSelect,
+  onToggle,
   onRename,
   onAddChild,
   onPublish,
   browsersBySource,
-}) => (
-  <NavLink
-    component='div'
-    label={folder.name}
-    description={publishedTo(folder, browsersBySource)}
-    active={selectedFolder === folder.id}
-    defaultOpened
-    childrenOffset={16}
-    onClick={() => onSelect(folder.id)}
-    rightSection={
+}) => {
+  const hasChildren = folder.children.length > 0;
+  const isOpen = openFolders.includes(folder.id);
+
+  // The chevron, the name and the menu are separate buttons side by side. A button cannot hold
+  // another button, and each of them has to be reachable from the keyboard.
+  return (
+    <Box>
       <Group
         gap={4}
         wrap='nowrap'
-        onClick={(event) => event.stopPropagation()}
+        align='center'
       >
-        <Badge
-          variant='light'
-          color='gray'
-        >
-          {folder.bookmarkCount}
-        </Badge>
+        {hasChildren ? (
+          <ActionIcon
+            variant='subtle'
+            color='gray'
+            size='sm'
+            aria-label={`${isOpen ? 'Collapse' : 'Expand'} ${folder.name}`}
+            aria-expanded={isOpen}
+            onClick={() => onToggle(folder.id)}
+          >
+            <span
+              style={{
+                display: 'inline-block',
+                transform: isOpen ? 'rotate(90deg)' : undefined,
+                transition: 'transform 150ms ease',
+              }}
+            >
+              ▸
+            </span>
+          </ActionIcon>
+        ) : (
+          <Box w={26} />
+        )}
+
+        <NavLink
+          label={<span title={folder.name}>{folder.name}</span>}
+          description={publishedTo(folder, browsersBySource)}
+          active={selectedFolder === folder.id}
+          noWrap
+          onClick={() => onSelect(folder.id)}
+          style={{ flex: 1, minWidth: 0 }}
+          styles={{ section: { flexShrink: 0 } }}
+          rightSection={
+            <Badge
+              variant='light'
+              color='gray'
+            >
+              {counts.get(folder.id) ?? folder.bookmarkCount}
+            </Badge>
+          }
+        />
+
         <Menu
           position='bottom-end'
           withinPortal
@@ -111,22 +151,29 @@ const FolderNode = ({
           </Menu.Dropdown>
         </Menu>
       </Group>
-    }
-  >
-    {folder.children.map((child) => (
-      <FolderNode
-        key={child.id}
-        folder={child}
-        selectedFolder={selectedFolder}
-        onSelect={onSelect}
-        onRename={onRename}
-        onAddChild={onAddChild}
-        onPublish={onPublish}
-        browsersBySource={browsersBySource}
-      />
-    ))}
-  </NavLink>
-);
+
+      {hasChildren && isOpen && (
+        <Box pl={12}>
+          {folder.children.map((child) => (
+            <FolderNode
+              key={child.id}
+              folder={child}
+              selectedFolder={selectedFolder}
+              openFolders={openFolders}
+              counts={counts}
+              onSelect={onSelect}
+              onToggle={onToggle}
+              onRename={onRename}
+              onAddChild={onAddChild}
+              onPublish={onPublish}
+              browsersBySource={browsersBySource}
+            />
+          ))}
+        </Box>
+      )}
+    </Box>
+  );
+};
 
 const FolderSidebar = () => {
   const folders = useBookmarkStore((state) => state.folders);
@@ -135,18 +182,28 @@ const FolderSidebar = () => {
   const setSelectedFolder = useBookmarkStore(
     (state) => state.setSelectedFolder
   );
+  const openFolders = useBookmarkStore((state) => state.openFolders);
+  const toggleFolder = useBookmarkStore((state) => state.toggleFolder);
+  const openFolder = useBookmarkStore((state) => state.openFolder);
 
   // { mode: 'create' | 'rename', parentId?, folder? } or null when closed
   const [editing, setEditing] = useState(null);
 
   const tree = useMemo(() => buildFolderTree(folders), [folders]);
-  const unfiledCount = useMemo(
-    () => bookmarks.filter((bookmark) => bookmark.folderId == null).length,
+  const counts = useMemo(() => subtreeCounts(folders), [folders]);
+  const liveBookmarks = useMemo(
+    () => bookmarks.filter((bookmark) => bookmark.deletedAt == null),
     [bookmarks]
+  );
+  const unfiledCount = useMemo(
+    () => liveBookmarks.filter((bookmark) => bookmark.folderId == null).length,
+    [liveBookmarks]
   );
 
   const sources = useBookmarkStore((state) => state.sources);
   const [publishing, setPublishing] = useState(null);
+  const [libraryOpened, { open: openLibrary, close: closeLibrary }] =
+    useDisclosure(false);
 
   const browsersBySource = useMemo(
     () => new Map(sources.map((source) => [source.id, source.browser])),
@@ -157,6 +214,20 @@ const FolderSidebar = () => {
     () => folders.find((folder) => folder.id === publishing) ?? null,
     [folders, publishing]
   );
+
+  // Opens every ancestor of a newly selected folder, so it is never hidden in a closed branch.
+  useEffect(() => {
+    if (typeof selectedFolder !== 'number') {
+      return;
+    }
+    const { folders: current } = useBookmarkStore.getState();
+    let parentId = current.find((folder) => folder.id === selectedFolder)
+      ?.parentId;
+    while (parentId != null) {
+      openFolder(parentId);
+      parentId = current.find((folder) => folder.id === parentId)?.parentId;
+    }
+  }, [selectedFolder, openFolder]);
 
   const closeModal = useCallback(() => setEditing(null), []);
   const openCreate = useCallback(
@@ -189,60 +260,80 @@ const FolderSidebar = () => {
         : 'New folder';
 
   return (
-    <Stack gap='xs'>
+    <Stack
+      gap='xs'
+      h='100%'
+    >
       <Button
         variant='light'
         onClick={() => openCreate(null)}
       >
         New folder
       </Button>
+      <Button
+        variant='subtle'
+        onClick={openLibrary}
+      >
+        Send everything to browsers…
+      </Button>
 
-      <div>
-        <NavLink
-          component='div'
-          label='All bookmarks'
-          active={selectedFolder === 'all'}
-          onClick={() => setSelectedFolder('all')}
-          rightSection={
-            <Badge
-              variant='light'
-              color='gray'
-            >
-              {bookmarks.length}
-            </Badge>
-          }
-        />
-        <NavLink
-          component='div'
-          label='Unfiled'
-          active={selectedFolder === 'unfiled'}
-          onClick={() => setSelectedFolder('unfiled')}
-          rightSection={
-            <Badge
-              variant='light'
-              color='gray'
-            >
-              {unfiledCount}
-            </Badge>
-          }
-        />
-        {tree.map((folder) => (
-          <FolderNode
-            key={folder.id}
-            folder={folder}
-            selectedFolder={selectedFolder}
-            onSelect={setSelectedFolder}
-            onRename={openRename}
-            onAddChild={openCreate}
-            onPublish={(target) => setPublishing(target.id)}
-            browsersBySource={browsersBySource}
+      <ScrollArea
+        type='auto'
+        style={{ flex: 1, minHeight: 0 }}
+      >
+        <div>
+          <NavLink
+            label='All bookmarks'
+            active={selectedFolder === 'all'}
+            onClick={() => setSelectedFolder('all')}
+            rightSection={
+              <Badge
+                variant='light'
+                color='gray'
+              >
+                {liveBookmarks.length}
+              </Badge>
+            }
           />
-        ))}
-      </div>
+          <NavLink
+            label='Unfiled'
+            active={selectedFolder === 'unfiled'}
+            onClick={() => setSelectedFolder('unfiled')}
+            rightSection={
+              <Badge
+                variant='light'
+                color='gray'
+              >
+                {unfiledCount}
+              </Badge>
+            }
+          />
+          {tree.map((folder) => (
+            <FolderNode
+              key={folder.id}
+              folder={folder}
+              selectedFolder={selectedFolder}
+              openFolders={openFolders}
+              counts={counts}
+              onSelect={setSelectedFolder}
+              onToggle={toggleFolder}
+              onRename={openRename}
+              onAddChild={openCreate}
+              onPublish={(target) => setPublishing(target.id)}
+              browsersBySource={browsersBySource}
+            />
+          ))}
+        </div>
+      </ScrollArea>
 
       <FolderTargetsModal
         folder={publishingFolder}
         onClose={() => setPublishing(null)}
+      />
+
+      <LibraryTargetsModal
+        opened={libraryOpened}
+        onClose={closeLibrary}
       />
 
       <FolderNameModal

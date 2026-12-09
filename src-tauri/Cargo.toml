@@ -1,8 +1,7 @@
 [package]
 name = "bookmark-store"
 version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
+description = "A local library of the bookmarks from every browser on this machine"
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -18,6 +17,7 @@ rusqlite = "0.40"
 url = "2"
 uuid = { version = "1.26.1", features = ["v4"] }
 md-5 = "0.11"
+tauri-plugin-opener = "2"
 
 [lib]
 name = "bookmark_store_lib"

@@ -46,6 +46,9 @@ export const groupSources = (sources) => {
 };
 
 export const bookmarkStatus = (bookmark) => {
+  if (bookmark.deletedAt != null) {
+    return 'removed';
+  }
   const sources = bookmark.sources ?? [];
   if (sources.length === 0) {
     return 'manual';
@@ -53,20 +56,33 @@ export const bookmarkStatus = (bookmark) => {
   return sources.some((source) => source.present) ? 'synced' : 'removed';
 };
 
-const SCHEMELESS_SCHEMES = /^(mailto|javascript|data|about):/i;
+// A scheme other than http or https, such as javascript: or mailto:, is refused rather than given
+// an https:// prefix. A port (localhost:3000) still counts as a host.
+const OTHER_SCHEME = /^[a-z][a-z0-9+.-]*:(?!\d)/i;
 
+// Only web addresses can be saved, because only web addresses are opened from the app.
 export const normalizeLink = (raw) => {
   const value = raw.trim();
   if (!value) {
     return null;
   }
 
-  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(value);
-  const candidate =
-    hasScheme || SCHEMELESS_SCHEMES.test(value) ? value : `https://${value}`;
+  let candidate = value;
+  if (!/^https?:\/\//i.test(value)) {
+    if (OTHER_SCHEME.test(value)) {
+      return null;
+    }
+    candidate = `https://${value}`;
+  }
 
   try {
-    new URL(candidate);
+    const url = new URL(candidate);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+      return null;
+    }
+    if (url.username || url.password) {
+      return null;
+    }
     return candidate;
   } catch {
     return null;
@@ -99,6 +115,49 @@ export const buildFolderTree = (folders) => {
   sortByPosition(roots);
 
   return roots;
+};
+
+const groupByParent = (folders) => {
+  const byParent = new Map();
+  for (const folder of folders) {
+    const key = folder.parentId ?? null;
+    byParent.set(key, [...(byParent.get(key) ?? []), folder]);
+  }
+  return byParent;
+};
+
+export const subtreeIds = (folders, folderId) => {
+  const byParent = groupByParent(folders);
+  const ids = new Set();
+  const pending = [folderId];
+  while (pending.length > 0) {
+    const id = pending.pop();
+    if (ids.has(id)) {
+      continue;
+    }
+    ids.add(id);
+    for (const child of byParent.get(id) ?? []) {
+      pending.push(child.id);
+    }
+  }
+  return ids;
+};
+
+export const subtreeCounts = (folders) => {
+  const byParent = groupByParent(folders);
+  const counts = new Map();
+
+  const total = (folder) => {
+    const sum = (byParent.get(folder.id) ?? []).reduce(
+      (acc, child) => acc + total(child),
+      folder.bookmarkCount
+    );
+    counts.set(folder.id, sum);
+    return sum;
+  };
+  (byParent.get(null) ?? []).forEach(total);
+
+  return counts;
 };
 
 export const folderOptions = (folders) => {

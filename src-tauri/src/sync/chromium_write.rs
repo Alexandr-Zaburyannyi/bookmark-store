@@ -327,6 +327,7 @@ mod tests {
                 external_id: external_id.map(str::to_string),
                 name: "Work".to_string(),
                 children,
+                library_hash: None,
             }],
             remove_ids: vec![],
         }

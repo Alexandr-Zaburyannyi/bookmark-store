@@ -23,7 +23,6 @@ dist-ssr
 *.sw?
 .claude
 
-# Lockfile, Claude Code guidance and planning docs
-pnpm-lock.yaml
+# Claude Code guidance and planning docs
 CLAUDE.md
 plans/

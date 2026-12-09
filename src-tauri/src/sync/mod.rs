@@ -3,6 +3,7 @@ pub mod chromium_write;
 pub mod discover;
 pub mod firefox;
 pub mod firefox_write;
+pub mod folders;
 pub mod writable;
 pub mod writeback;
 
@@ -56,6 +57,8 @@ pub struct Entry {
     pub title: String,
     pub url: String,
     pub folder_path: String,
+    /// Browser ids of the folders between the root and this bookmark, outermost first.
+    pub folder_ids: Vec<String>,
     pub added_at: Option<i64>,
 }
 
@@ -160,6 +163,14 @@ pub fn sync_all(conn: &mut Connection) -> SyncSummary {
                 failed.push(FailedSource { label, error });
             }
         }
+    }
+
+    // Filed before write-back, so new browser bookmarks go out in their folders.
+    if let Err(e) = folders::file_new_bookmarks(conn, now_ms()) {
+        failed.push(FailedSource {
+            label: "folders".to_string(),
+            error: e.to_string(),
+        });
     }
 
     let write_back = writeback::apply_all(conn);
@@ -276,6 +287,8 @@ fn sync_source(
             ])?;
         }
     }
+
+    folders::import_paths(&tx, source_id, entries, run_at)?;
 
     let removed = tx.execute(
         "UPDATE bookmark_sources SET present = 0, removed_at = ?1

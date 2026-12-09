@@ -1,4 +1,3 @@
-/** @format */
 import { memo, useMemo, useState } from 'react';
 import { Button, Flex, Select, Textarea, TextInput } from '@mantine/core';
 import { useForm } from '@mantine/form';

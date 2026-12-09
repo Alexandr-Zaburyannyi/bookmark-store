@@ -1,8 +1,13 @@
 use rusqlite::{params, Connection, OptionalExtension, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 static DB_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// How long a write waits for another connection to finish before it fails with "database is
+/// locked". Sync and the commands can run at the same time.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn set_db_path(path: PathBuf) {
     DB_PATH
@@ -13,6 +18,9 @@ pub fn set_db_path(path: PathBuf) {
 pub fn connect_to_db() -> Result<Connection> {
     let path = DB_PATH.get().expect("db path not set");
     let conn = Connection::open(path)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    // WAL lets readers run while a write is in progress.
+    conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "foreign_keys", true)?;
     Ok(conn)
 }
@@ -31,16 +39,56 @@ pub fn initialize_db(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub fn migrate(conn: &mut Connection) -> Result<()> {
-    let current_version: i64 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+type Migration = fn(&rusqlite::Transaction) -> Result<()>;
 
-    let migrations: Vec<fn(&rusqlite::Transaction) -> Result<()>> = vec![
+fn migrations() -> Vec<Migration> {
+    vec![
         migration_001_sync_schema,
         migration_002_folders,
         migration_003_write_back,
-    ];
+        migration_004_folder_imports,
+        migration_005_library_targets,
+        migration_006_drop_relevant,
+    ]
+}
 
-    for (i, migration) in migrations.iter().enumerate() {
+/// The `PRAGMA user_version` that a fully migrated database reports.
+pub fn latest_version() -> i64 {
+    migrations().len() as i64
+}
+
+/// Copies the library before migrations that change it, so an upgrade can be undone by hand. A
+/// new install has no bookmarks yet and nothing to keep. Returns the copy's path when one is made.
+pub fn back_up_before_migrating(
+    conn: &Connection,
+    backup_dir: &Path,
+) -> std::result::Result<Option<PathBuf>, String> {
+    let to_string = |e: rusqlite::Error| e.to_string();
+    let current: i64 = conn
+        .query_row("PRAGMA user_version;", [], |row| row.get(0))
+        .map_err(to_string)?;
+    let has_bookmarks: bool = conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM bookmarks);", [], |row| {
+            row.get(0)
+        })
+        .map_err(to_string)?;
+    if current >= latest_version() || !has_bookmarks {
+        return Ok(None);
+    }
+
+    std::fs::create_dir_all(backup_dir).map_err(|e| e.to_string())?;
+    let path = backup_dir.join(format!("library-before-v{}.db", latest_version()));
+    let _ = std::fs::remove_file(&path);
+    let target = path.to_str().ok_or("backup path is not valid UTF-8")?;
+    conn.execute("VACUUM INTO ?1;", params![target])
+        .map_err(to_string)?;
+    Ok(Some(path))
+}
+
+pub fn migrate(conn: &mut Connection) -> Result<()> {
+    let current_version: i64 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+
+    for (i, migration) in migrations().iter().enumerate() {
         let version = (i + 1) as i64;
         if version <= current_version {
             continue;
@@ -137,6 +185,39 @@ fn migration_003_write_back(tx: &rusqlite::Transaction) -> Result<()> {
     )
 }
 
+/// `folder_imports` maps a merged browser folder path to the app folder made for it; a NULL
+/// folder_id means the user deleted that folder. `folder_assigned` is set once a bookmark's
+/// folder has been chosen, by sync or by the user, so sync never moves it again.
+fn migration_004_folder_imports(tx: &rusqlite::Transaction) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE folder_imports (
+           path_key  TEXT PRIMARY KEY,
+           folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL
+         );
+         ALTER TABLE bookmarks ADD COLUMN folder_assigned INTEGER NOT NULL DEFAULT 0;
+         UPDATE bookmarks SET folder_assigned = 1
+         WHERE folder_id IS NOT NULL
+            OR NOT EXISTS (SELECT 1 FROM bookmark_sources bs WHERE bs.bookmark_id = bookmarks.id);",
+    )
+}
+
+/// A `library` target publishes the whole app library to one browser profile, so it has no
+/// folder_id. It is republished when `pushed_hash`, the hash of the tree last written, no longer
+/// matches the library.
+fn migration_005_library_targets(tx: &rusqlite::Transaction) -> Result<()> {
+    tx.execute_batch(
+        "ALTER TABLE folder_targets ADD COLUMN kind TEXT NOT NULL DEFAULT 'folder';
+         ALTER TABLE folder_targets ADD COLUMN pushed_hash TEXT;
+         CREATE UNIQUE INDEX idx_folder_targets_library ON folder_targets(source_id)
+           WHERE kind = 'library';",
+    )
+}
+
+/// Nothing reads `relevant`, and the column never had a meaning in the app.
+fn migration_006_drop_relevant(tx: &rusqlite::Transaction) -> Result<()> {
+    tx.execute_batch("ALTER TABLE bookmarks DROP COLUMN relevant;")
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum AddOutcome {
     Added,
@@ -207,7 +288,7 @@ pub fn add_or_restore_bookmark(
             tx.execute(
                 "UPDATE bookmarks
                  SET deleted_at = NULL, name = ?1, link = ?2, description = ?3,
-                     folder_id = ?4, created_at = ?5, updated_at = ?5
+                     folder_id = ?4, folder_assigned = 1, created_at = ?5, updated_at = ?5
                  WHERE id = ?6;",
                 params![name, link, description, folder_id, now, id],
             )?;
@@ -219,8 +300,8 @@ pub fn add_or_restore_bookmark(
         }
         None => {
             tx.execute(
-                "INSERT INTO bookmarks (name, link, description, folder_id, url_key, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6);",
+                "INSERT INTO bookmarks (name, link, description, folder_id, folder_assigned, url_key, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?6);",
                 params![name, link, description, folder_id, key, now],
             )?;
             (tx.last_insert_rowid(), AddOutcome::Added)
@@ -230,6 +311,90 @@ pub fn add_or_restore_bookmark(
     touch_folder_updated_at(&tx, folder_id, now)?;
     tx.commit()?;
     Ok((id, name.to_string(), outcome))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    Restored(String),
+    NotDeleted,
+    Duplicate,
+}
+
+/// Undoes a delete made in the app. Cancelling the pending delete keeps browsers that still
+/// hold the bookmark from losing it on the next write-back.
+pub fn restore_bookmark(conn: &mut Connection, id: i64, now: i64) -> Result<RestoreOutcome> {
+    let tx = conn.transaction()?;
+
+    let deleted: Option<(String, String, Option<i64>)> = tx
+        .query_row(
+            "SELECT name, url_key, folder_id FROM bookmarks WHERE id = ?1 AND deleted_at IS NOT NULL;",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((name, key, folder_id)) = deleted else {
+        return Ok(RestoreOutcome::NotDeleted);
+    };
+
+    let live_twin: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM bookmarks WHERE url_key = ?1 AND deleted_at IS NULL AND id != ?2 LIMIT 1;",
+            params![key, id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if live_twin.is_some() {
+        return Ok(RestoreOutcome::Duplicate);
+    }
+
+    tx.execute(
+        "UPDATE bookmarks SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2;",
+        params![now, id],
+    )?;
+    tx.execute(
+        "UPDATE bookmark_sources SET pending_delete = 0 WHERE bookmark_id = ?1;",
+        params![id],
+    )?;
+    touch_folder_updated_at(&tx, folder_id, now)?;
+    tx.commit()?;
+    Ok(RestoreOutcome::Restored(name))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PurgeOutcome {
+    Purged(String),
+    NotDeleted,
+    StillInBrowsers,
+}
+
+/// Deletes a bookmark that was already deleted in the app. Refuses while a browser still
+/// holds it, because the cascade would drop the pending delete and sync would re-import it.
+pub fn purge_bookmark(conn: &mut Connection, id: i64) -> Result<PurgeOutcome> {
+    let tx = conn.transaction()?;
+
+    let name: Option<String> = tx
+        .query_row(
+            "SELECT name FROM bookmarks WHERE id = ?1 AND deleted_at IS NOT NULL;",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(name) = name else {
+        return Ok(PurgeOutcome::NotDeleted);
+    };
+
+    let still_present: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bookmark_sources WHERE bookmark_id = ?1 AND present = 1);",
+        params![id],
+        |row| row.get(0),
+    )?;
+    if still_present {
+        return Ok(PurgeOutcome::StillInBrowsers);
+    }
+
+    tx.execute("DELETE FROM bookmarks WHERE id = ?1;", params![id])?;
+    tx.commit()?;
+    Ok(PurgeOutcome::Purged(name))
 }
 
 #[cfg(test)]
@@ -347,7 +512,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, latest_version());
 
         conn.execute(
             "INSERT INTO folders (id, name, parent_id, created_at, updated_at) VALUES (1, 'parent', NULL, 0, 0)",
@@ -416,5 +581,235 @@ mod tests {
             .unwrap();
         assert_eq!(folder_id, None);
         assert_eq!(external_id.as_deref(), Some("guid"));
+    }
+
+    #[test]
+    fn restoring_a_deleted_bookmark_cancels_its_pending_browser_deletes() {
+        let mut conn = migrated_database();
+
+        let (id, _, _) =
+            add_or_restore_bookmark(&mut conn, "Old", "https://a.com", "", None, 100).unwrap();
+        conn.execute(
+            "UPDATE bookmarks SET deleted_at = 150 WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sources (id, path, family, browser, profile) VALUES (1, '/p', 'chromium', 'Brave', 'Default')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bookmark_sources (bookmark_id, source_id, external_id, title, folder_path, present, last_seen_at, pending_delete)
+             VALUES (?1, 1, 'g-1', 'Old', '', 1, 0, 1)",
+            params![id],
+        )
+        .unwrap();
+
+        let outcome = restore_bookmark(&mut conn, id, 300).unwrap();
+        assert_eq!(outcome, RestoreOutcome::Restored("Old".to_string()));
+
+        let (deleted_at, pending): (Option<i64>, i64) = conn
+            .query_row(
+                "SELECT b.deleted_at, bs.pending_delete
+                 FROM bookmarks b JOIN bookmark_sources bs ON bs.bookmark_id = b.id
+                 WHERE b.id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(deleted_at, None);
+        assert_eq!(pending, 0);
+    }
+
+    #[test]
+    fn restoring_is_refused_when_a_live_bookmark_has_the_same_link() {
+        let mut conn = migrated_database();
+
+        let (id, _, _) =
+            add_or_restore_bookmark(&mut conn, "Old", "https://a.com", "", None, 100).unwrap();
+        conn.execute(
+            "UPDATE bookmarks SET deleted_at = 150 WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bookmarks (name, link, description, folder_id, folder_assigned, url_key, created_at, updated_at)
+             VALUES ('Live', 'https://a.com', '', NULL, 1, 'https://a.com/', 200, 200)",
+            [],
+        )
+        .unwrap();
+
+        assert_eq!(
+            restore_bookmark(&mut conn, id, 300).unwrap(),
+            RestoreOutcome::Duplicate
+        );
+
+        let deleted_at: Option<i64> = conn
+            .query_row(
+                "SELECT deleted_at FROM bookmarks WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(deleted_at, Some(150));
+    }
+
+    #[test]
+    fn restoring_a_live_bookmark_does_nothing() {
+        let mut conn = migrated_database();
+
+        let (id, _, _) =
+            add_or_restore_bookmark(&mut conn, "Live", "https://a.com", "", None, 100).unwrap();
+
+        assert_eq!(
+            restore_bookmark(&mut conn, id, 300).unwrap(),
+            RestoreOutcome::NotDeleted
+        );
+
+        let updated_at: i64 = conn
+            .query_row(
+                "SELECT updated_at FROM bookmarks WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(updated_at, 100);
+    }
+
+    #[test]
+    fn purging_a_deleted_bookmark_removes_it_and_its_sources() {
+        let mut conn = migrated_database();
+
+        let (id, _, _) =
+            add_or_restore_bookmark(&mut conn, "Old", "https://a.com", "", None, 100).unwrap();
+        conn.execute(
+            "UPDATE bookmarks SET deleted_at = 150 WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sources (id, path, family, browser, profile) VALUES (1, '/p', 'chromium', 'Brave', 'Default')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bookmark_sources (bookmark_id, source_id, external_id, title, folder_path, present, last_seen_at)
+             VALUES (?1, 1, 'g-1', 'Old', '', 0, 0)",
+            params![id],
+        )
+        .unwrap();
+
+        assert_eq!(
+            purge_bookmark(&mut conn, id).unwrap(),
+            PurgeOutcome::Purged("Old".to_string())
+        );
+
+        let bookmarks: i64 = conn
+            .query_row("SELECT COUNT(*) FROM bookmarks", [], |row| row.get(0))
+            .unwrap();
+        let sources: i64 = conn
+            .query_row("SELECT COUNT(*) FROM bookmark_sources", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(bookmarks, 0);
+        assert_eq!(sources, 0);
+    }
+
+    #[test]
+    fn purging_a_live_bookmark_does_nothing() {
+        let mut conn = migrated_database();
+
+        let (id, _, _) =
+            add_or_restore_bookmark(&mut conn, "Live", "https://a.com", "", None, 100).unwrap();
+
+        assert_eq!(
+            purge_bookmark(&mut conn, id).unwrap(),
+            PurgeOutcome::NotDeleted
+        );
+
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM bookmarks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn purging_is_refused_while_a_browser_still_holds_the_bookmark() {
+        let mut conn = migrated_database();
+
+        let (id, _, _) =
+            add_or_restore_bookmark(&mut conn, "Old", "https://a.com", "", None, 100).unwrap();
+        conn.execute(
+            "UPDATE bookmarks SET deleted_at = 150 WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sources (id, path, family, browser, profile) VALUES (1, '/p', 'chromium', 'Brave', 'Default')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bookmark_sources (bookmark_id, source_id, external_id, title, folder_path, present, last_seen_at, pending_delete)
+             VALUES (?1, 1, 'g-1', 'Old', '', 1, 0, 1)",
+            params![id],
+        )
+        .unwrap();
+
+        assert_eq!(
+            purge_bookmark(&mut conn, id).unwrap(),
+            PurgeOutcome::StillInBrowsers
+        );
+
+        let bookmarks: i64 = conn
+            .query_row("SELECT COUNT(*) FROM bookmarks", [], |row| row.get(0))
+            .unwrap();
+        let sources: i64 = conn
+            .query_row("SELECT COUNT(*) FROM bookmark_sources", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(bookmarks, 1);
+        assert_eq!(sources, 1);
+    }
+
+    #[test]
+    fn migrations_drop_the_unused_relevant_column() {
+        let conn = migrated_database();
+        let has_column: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bookmarks') WHERE name = 'relevant');",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!has_column);
+    }
+
+    #[test]
+    fn a_library_with_pending_migrations_is_copied_before_they_run() {
+        let mut conn = migrated_database();
+        add_or_restore_bookmark(&mut conn, "Kept", "https://a.com", "", None, 100).unwrap();
+        conn.pragma_update(None, "user_version", latest_version() - 1)
+            .unwrap();
+
+        let dir =
+            std::env::temp_dir().join(format!("bookmark-store-backup-test-{}", std::process::id()));
+        let backup = back_up_before_migrating(&conn, &dir)
+            .unwrap()
+            .expect("a backup is made");
+        let copy = Connection::open(&backup).unwrap();
+        let kept: i64 = copy
+            .query_row("SELECT COUNT(*) FROM bookmarks", [], |row| row.get(0))
+            .unwrap();
+        drop(copy);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(kept, 1);
+
+        conn.pragma_update(None, "user_version", latest_version())
+            .unwrap();
+        assert_eq!(back_up_before_migrating(&conn, &dir).unwrap(), None);
     }
 }

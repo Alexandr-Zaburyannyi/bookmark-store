@@ -1,4 +1,3 @@
-/** @format */
 import { useMemo } from 'react';
 import Fuse from 'fuse.js';
 
