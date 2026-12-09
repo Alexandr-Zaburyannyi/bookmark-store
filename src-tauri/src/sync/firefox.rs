@@ -15,7 +15,7 @@ pub fn set_scratch_dir(path: PathBuf) {
         .expect("set_scratch_dir called more than once");
 }
 
-const TREE_QUERY: &str = "
+const TREE_QUERY: &str = r"
 WITH RECURSIVE tree(id, path, folder_ids) AS (
   SELECT id, CASE guid WHEN 'menu________'  THEN 'Bookmarks Menu'
                        WHEN 'toolbar_____'  THEN 'Bookmarks Toolbar'
@@ -23,7 +23,8 @@ WITH RECURSIVE tree(id, path, folder_ids) AS (
                        WHEN 'mobile______'  THEN 'Mobile Bookmarks' END, ''
   FROM moz_bookmarks WHERE parent = 1 AND guid <> 'tags________'
   UNION ALL
-  SELECT b.id, tree.path || '/' || b.title,
+  SELECT b.id,
+         tree.path || '/' || replace(replace(COALESCE(b.title, ''), '\', '\\'), '/', '\/'),
          CASE tree.folder_ids WHEN '' THEN b.guid ELSE tree.folder_ids || ',' || b.guid END
   FROM moz_bookmarks b JOIN tree ON b.parent = tree.id WHERE b.type = 2
 )
@@ -172,6 +173,22 @@ mod tests {
         assert_eq!(entries[0].url, "https://rust-lang.org");
         assert_eq!(entries[0].folder_path, "Bookmarks Toolbar/Dev");
         assert_eq!(entries[0].folder_ids, vec!["folder1_____".to_string()]);
+    }
+
+    #[test]
+    fn escapes_slashes_in_folder_names() {
+        let conn = build_fixture();
+        conn.execute_batch(
+            "INSERT INTO moz_bookmarks (id, type, fk, parent, title, guid, dateAdded) VALUES
+                (10, 2, NULL, 3, 'a/b', 'folder2_____', NULL),
+                (11, 1, 100, 10, 'Slashed', 'bm2_________', 1700000000000000);",
+        )
+        .unwrap();
+
+        let entries = query_entries(&conn).unwrap();
+        let slashed = entries.iter().find(|e| e.title == "Slashed").unwrap();
+
+        assert_eq!(slashed.folder_path, r"Bookmarks Toolbar/a\/b");
     }
 
     #[test]

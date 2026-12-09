@@ -45,8 +45,10 @@ export const groupSources = (sources) => {
   });
 };
 
+export const isDeleted = (bookmark) => bookmark.deletedAt != null;
+
 export const bookmarkStatus = (bookmark) => {
-  if (bookmark.deletedAt != null) {
+  if (isDeleted(bookmark)) {
     return 'removed';
   }
   const sources = bookmark.sources ?? [];

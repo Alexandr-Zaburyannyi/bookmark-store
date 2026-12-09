@@ -2,7 +2,7 @@
 //! the app, or a bookmark has been given its folder, sync never changes them again, so renames,
 //! moves and deletes made in the app stick.
 
-use super::Entry;
+use super::{escape_segment, Entry};
 use rusqlite::{params, Connection, OptionalExtension, Result};
 use std::collections::{HashMap, HashSet};
 
@@ -18,18 +18,46 @@ fn canonical_root(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Splits a folder path at its unescaped `/`, undoing `escape_segment` on each name.
+fn split_path(folder_path: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut chars = folder_path.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some(escaped) = chars.next() {
+                    current.push(escaped);
+                }
+            }
+            '/' => parts.push(std::mem::take(&mut current)),
+            _ => current.push(c),
+        }
+    }
+    parts.push(current);
+    parts
+}
+
+/// The path as the person reads it: names joined with `/`, without the escapes.
+pub fn display_path(folder_path: &str) -> String {
+    if folder_path.is_empty() {
+        return String::new();
+    }
+    split_path(folder_path).join("/")
+}
+
 /// Splits a browser folder path into the app folder names along it, root first.
 pub fn segments(folder_path: &str) -> Vec<String> {
     if folder_path.is_empty() {
         return Vec::new();
     }
-    let mut parts: Vec<String> = folder_path
-        .split('/')
+    let mut parts: Vec<String> = split_path(folder_path)
+        .into_iter()
         .map(|part| {
             if part.trim().is_empty() {
                 "Untitled".to_string()
             } else {
-                part.to_string()
+                part
             }
         })
         .collect();
@@ -40,7 +68,12 @@ pub fn segments(folder_path: &str) -> Vec<String> {
 }
 
 fn path_key(segments: &[String]) -> String {
-    segments.join("/").to_lowercase()
+    segments
+        .iter()
+        .map(|segment| escape_segment(segment))
+        .collect::<Vec<_>>()
+        .join("/")
+        .to_lowercase()
 }
 
 /// `Some(Some(id))`: imported as folder `id`. `Some(None)`: imported, then deleted in the app.
@@ -205,6 +238,18 @@ pub fn file_new_bookmarks(conn: &mut Connection, now: i64) -> Result<i64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_slash_inside_a_folder_name_does_not_add_a_level() {
+        let path = format!("Bookmarks bar/{}", escape_segment(r"a/b\c"));
+
+        assert_eq!(segments(&path), vec!["Bookmarks bar", r"a/b\c"]);
+        assert_eq!(display_path(&path), r"Bookmarks bar/a/b\c");
+        assert_ne!(
+            path_key(&segments(&path)),
+            path_key(&segments("Bookmarks bar/a/b"))
+        );
+    }
+
     use super::*;
     use crate::db::{initialize_db, migrate};
 

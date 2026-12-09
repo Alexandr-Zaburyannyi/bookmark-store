@@ -2,14 +2,17 @@
 //! functions, so the rules that keep the library consistent can be tested on an in-memory
 //! database.
 
-use crate::url_key;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 const MISSING_BOOKMARK: &str = "That bookmark no longer exists";
 const MISSING_FOLDER: &str = "That folder no longer exists";
 
-/// (target id, source id, browser's folder id if it has written one)
-type Target = (i64, i64, Option<String>);
+struct Target {
+    id: i64,
+    source_id: i64,
+    /// The browser's folder id, once it has written one.
+    external_id: Option<String>,
+}
 
 fn db_error(error: rusqlite::Error) -> String {
     error.to_string()
@@ -144,23 +147,20 @@ pub fn move_bookmark(
     tx.commit().map_err(db_error)
 }
 
-/// Changes the fields that are given and leaves the rest alone. A link must stay unique in the
-/// library, the same rule `add_or_restore_bookmark` applies, because sync attaches browser copies
-/// to one row per link.
+/// Changes the name and description that are given and leaves the rest alone. The link cannot be
+/// changed: sync attaches browser copies to one row per link, so a new link would bring the old
+/// one back as a second bookmark.
 pub fn update_bookmark(
     conn: &mut Connection,
     bookmark_id: i64,
     name: Option<&str>,
-    link: Option<&str>,
     description: Option<&str>,
     now: i64,
 ) -> Result<(), String> {
     let name = name
         .map(|name| required(name, "Name cannot be empty"))
         .transpose()?;
-    let link = link.map(url_key::web_link).transpose()?;
     let description = description.map(str::trim);
-    let key = link.as_deref().map(url_key::url_key);
 
     let tx = conn.transaction().map_err(db_error)?;
 
@@ -174,39 +174,13 @@ pub fn update_bookmark(
         .map_err(db_error)?;
     let folder_id = row.ok_or_else(|| MISSING_BOOKMARK.to_string())?;
 
-    if let Some(key) = &key {
-        // A live row first, so the message names the bookmark the user can see.
-        let twin: Option<(String, Option<i64>)> = tx
-            .query_row(
-                "SELECT name, deleted_at FROM bookmarks
-                 WHERE url_key = ?1 AND id != ?2
-                 ORDER BY deleted_at IS NOT NULL, id LIMIT 1;",
-                params![key, bookmark_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(db_error)?;
-        match twin {
-            Some((_, Some(_))) => {
-                return Err(
-                    "That link is in Removed. Restore it or delete it permanently first"
-                        .to_string(),
-                )
-            }
-            Some((name, None)) => return Err(format!("Already saved as “{name}”")),
-            None => {}
-        }
-    }
-
     tx.execute(
         "UPDATE bookmarks
          SET name = COALESCE(?1, name),
-             link = COALESCE(?2, link),
-             description = COALESCE(?3, description),
-             url_key = COALESCE(?4, url_key),
-             updated_at = ?5
-         WHERE id = ?6;",
-        params![name, link.as_deref(), description, key, now, bookmark_id],
+             description = COALESCE(?2, description),
+             updated_at = ?3
+         WHERE id = ?4;",
+        params![name, description, now, bookmark_id],
     )
     .map_err(db_error)?;
 
@@ -214,26 +188,59 @@ pub fn update_bookmark(
     tx.commit().map_err(db_error)
 }
 
-fn folder_targets(tx: &Transaction, folder_id: i64) -> Result<Vec<Target>, String> {
-    let mut stmt = tx
-        .prepare("SELECT id, source_id, external_id FROM folder_targets WHERE folder_id = ?1;")
+/// Marks a bookmark deleted and queues its removal from the browsers that still hold it. Returns
+/// how many bookmarks changed: 0 when it was already deleted.
+pub fn delete_bookmark(conn: &mut Connection, bookmark_id: i64, now: i64) -> Result<i64, String> {
+    let tx = conn.transaction().map_err(db_error)?;
+
+    let changed = tx
+        .execute(
+            "UPDATE bookmarks SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL;",
+            params![now, bookmark_id],
+        )
+        .map_err(db_error)? as i64;
+
+    if changed > 0 {
+        tx.execute(
+            "UPDATE bookmark_sources SET pending_delete = 1
+             WHERE bookmark_id = ?1 AND present = 1;",
+            params![bookmark_id],
+        )
         .map_err(db_error)?;
-    let rows = stmt
-        .query_map(params![folder_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
-        .map_err(db_error)?
-        .collect::<rusqlite::Result<Vec<_>>>()
+
+        tx.execute(
+            "UPDATE folders SET updated_at = ?1
+             WHERE id = (SELECT folder_id FROM bookmarks WHERE id = ?2);",
+            params![now, bookmark_id],
+        )
         .map_err(db_error)?;
-    Ok(rows)
+    }
+
+    tx.commit().map_err(db_error)?;
+    Ok(changed)
 }
 
-fn library_targets(tx: &Transaction) -> Result<Vec<Target>, String> {
+/// The targets of one top-level folder, or of the whole library when `folder_id` is None.
+fn targets(tx: &Transaction, folder_id: Option<i64>) -> Result<Vec<Target>, String> {
+    let kind = if folder_id.is_some() {
+        "folder"
+    } else {
+        "library"
+    };
     let mut stmt = tx
-        .prepare("SELECT id, source_id, external_id FROM folder_targets WHERE kind = 'library';")
+        .prepare(
+            "SELECT id, source_id, external_id FROM folder_targets
+             WHERE folder_id IS ?1 AND kind = ?2;",
+        )
         .map_err(db_error)?;
     let rows = stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .query_map(params![folder_id, kind], |row| {
+            Ok(Target {
+                id: row.get(0)?,
+                source_id: row.get(1)?,
+                external_id: row.get(2)?,
+            })
+        })
         .map_err(db_error)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(db_error)?;
@@ -244,19 +251,19 @@ fn library_targets(tx: &Transaction) -> Result<Vec<Target>, String> {
 /// stays as 'remove', so the next write-back takes its folder out of that browser. One that never
 /// wrote anything is deleted.
 fn retire_unchosen(tx: &Transaction, targets: Vec<Target>, chosen: &[i64]) -> Result<(), String> {
-    for (target_id, source_id, external_id) in targets {
-        if chosen.contains(&source_id) {
+    for target in targets {
+        if chosen.contains(&target.source_id) {
             continue;
         }
-        if external_id.is_none() {
+        if target.external_id.is_none() {
             tx.execute(
                 "DELETE FROM folder_targets WHERE id = ?1;",
-                params![target_id],
+                params![target.id],
             )
         } else {
             tx.execute(
                 "UPDATE folder_targets SET state = 'remove' WHERE id = ?1;",
-                params![target_id],
+                params![target.id],
             )
         }
         .map_err(db_error)?;
@@ -287,7 +294,7 @@ pub fn set_folder_targets(
         .map_err(db_error)?;
     }
 
-    let existing = folder_targets(&tx, folder_id)?;
+    let existing = targets(&tx, Some(folder_id))?;
     retire_unchosen(&tx, existing, source_ids)?;
     tx.commit().map_err(db_error)
 }
@@ -306,7 +313,7 @@ pub fn set_library_targets(conn: &mut Connection, source_ids: &[i64]) -> Result<
         .map_err(db_error)?;
     }
 
-    let existing = library_targets(&tx)?;
+    let existing = targets(&tx, None)?;
     retire_unchosen(&tx, existing, source_ids)?;
     tx.commit().map_err(db_error)
 }
@@ -358,7 +365,7 @@ mod tests {
             db::add_or_restore_bookmark(&mut conn, "Old", "https://a.com", "keep", None, 100)
                 .unwrap();
 
-        update_bookmark(&mut conn, id, Some("New"), None, None, 200).unwrap();
+        update_bookmark(&mut conn, id, Some("New"), None, 200).unwrap();
 
         assert_eq!(
             bookmark_row(&conn, id),
@@ -372,69 +379,48 @@ mod tests {
     }
 
     #[test]
-    fn update_moves_the_url_key_with_the_link() {
+    fn delete_queues_browser_removal_once() {
         let mut conn = database();
+        add_source(&conn, 1);
         let (id, _, _) =
-            db::add_or_restore_bookmark(&mut conn, "Old", "https://a.com", "", None, 100).unwrap();
-
-        update_bookmark(&mut conn, id, None, Some(" https://b.com "), None, 200).unwrap();
-
-        let (_, link, _, key) = bookmark_row(&conn, id);
-        assert_eq!(link, "https://b.com");
-        assert_eq!(key, "https://b.com/");
-    }
-
-    #[test]
-    fn update_refuses_a_link_another_bookmark_already_has() {
-        let mut conn = database();
-        db::add_or_restore_bookmark(&mut conn, "First", "https://a.com", "", None, 100).unwrap();
-        let (second, _, _) =
-            db::add_or_restore_bookmark(&mut conn, "Second", "https://b.com", "", None, 100)
-                .unwrap();
-
-        let error =
-            update_bookmark(&mut conn, second, None, Some("https://A.com"), None, 200).unwrap_err();
-
-        assert_eq!(error, "Already saved as “First”");
-        assert_eq!(bookmark_row(&conn, second).1, "https://b.com");
-    }
-
-    #[test]
-    fn update_refuses_a_link_that_is_in_removed() {
-        let mut conn = database();
-        let (deleted, _, _) =
-            db::add_or_restore_bookmark(&mut conn, "Gone", "https://a.com", "", None, 100).unwrap();
+            db::add_or_restore_bookmark(&mut conn, "Name", "https://a.com", "", None, 100).unwrap();
         conn.execute(
-            "UPDATE bookmarks SET deleted_at = 150 WHERE id = ?1",
-            params![deleted],
+            "INSERT INTO bookmark_sources
+               (bookmark_id, source_id, external_id, title, folder_path, present, last_seen_at)
+             VALUES (?1, 1, 'g', 'Name', '', 1, 0)",
+            params![id],
         )
         .unwrap();
-        let (live, _, _) =
-            db::add_or_restore_bookmark(&mut conn, "Live", "https://b.com", "", None, 100).unwrap();
 
-        let error =
-            update_bookmark(&mut conn, live, None, Some("https://a.com"), None, 200).unwrap_err();
+        assert_eq!(delete_bookmark(&mut conn, id, 200).unwrap(), 1);
+        assert_eq!(delete_bookmark(&mut conn, id, 300).unwrap(), 0);
 
-        assert_eq!(
-            error,
-            "That link is in Removed. Restore it or delete it permanently first"
-        );
+        let pending: i64 = conn
+            .query_row(
+                "SELECT pending_delete FROM bookmark_sources WHERE bookmark_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let deleted_at: i64 = conn
+            .query_row(
+                "SELECT deleted_at FROM bookmarks WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!((pending, deleted_at), (1, 200));
     }
 
     #[test]
-    fn update_rejects_an_empty_name_and_links_that_are_not_web_addresses() {
+    fn update_rejects_an_empty_name() {
         let mut conn = database();
         let (id, _, _) =
             db::add_or_restore_bookmark(&mut conn, "Name", "https://a.com", "", None, 100).unwrap();
 
         assert_eq!(
-            update_bookmark(&mut conn, id, Some("   "), None, None, 200).unwrap_err(),
+            update_bookmark(&mut conn, id, Some("   "), None, 200).unwrap_err(),
             "Name cannot be empty"
-        );
-        assert_eq!(
-            update_bookmark(&mut conn, id, None, Some("javascript:alert(1)"), None, 200)
-                .unwrap_err(),
-            "Only http and https links can be saved"
         );
         assert_eq!(bookmark_row(&conn, id).0, "Name");
     }
@@ -443,7 +429,7 @@ mod tests {
     fn update_reports_a_bookmark_that_does_not_exist() {
         let mut conn = database();
         assert_eq!(
-            update_bookmark(&mut conn, 999, Some("x"), None, None, 1).unwrap_err(),
+            update_bookmark(&mut conn, 999, Some("x"), None, 1).unwrap_err(),
             MISSING_BOOKMARK
         );
     }

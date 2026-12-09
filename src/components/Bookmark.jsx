@@ -11,7 +11,7 @@ import { useElementSize } from '@mantine/hooks';
 import useBookmarkStore from '../store/store';
 import usePaginate from '../hooks/usePaginate';
 import useBookmarkSearch from '../hooks/useBookmarkSearch';
-import { bookmarkStatus, subtreeIds } from '../helpers/helpers';
+import { bookmarkStatus, isDeleted, subtreeIds } from '../helpers/helpers';
 import { CARD_HEIGHT, GRID_GAP } from '../config/config';
 import BookmarksList from './BookmarksList';
 import SearchInput from './SearchInput';
@@ -76,7 +76,7 @@ const BookmarkPage = () => {
       manual: 0,
     };
     for (const bookmark of folderBookmarks) {
-      if (bookmark.deletedAt == null) {
+      if (!isDeleted(bookmark)) {
         counts.all += 1;
       }
       counts[bookmarkStatus(bookmark)] += 1;
@@ -86,7 +86,7 @@ const BookmarkPage = () => {
 
   const filteredBookmarks = useMemo(() => {
     if (statusFilter === 'all') {
-      return folderBookmarks.filter((bookmark) => bookmark.deletedAt == null);
+      return folderBookmarks.filter((bookmark) => !isDeleted(bookmark));
     }
     return folderBookmarks.filter(
       (bookmark) => bookmarkStatus(bookmark) === statusFilter

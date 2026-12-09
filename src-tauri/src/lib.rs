@@ -98,7 +98,7 @@ fn get_bookmarks() -> Result<Vec<BookmarkDto>, String> {
                         source_id: row.get(1)?,
                         browser: row.get(2)?,
                         profile: row.get(3)?,
-                        folder_path: row.get(4)?,
+                        folder_path: sync::folders::display_path(&row.get::<_, String>(4)?),
                         present: row.get::<_, i64>(5)? != 0,
                     },
                 ))
@@ -146,7 +146,6 @@ fn get_bookmarks() -> Result<Vec<BookmarkDto>, String> {
 #[tauri::command]
 fn update_bookmark(
     name: Option<String>,
-    link: Option<String>,
     description: Option<String>,
     bookmark_id: i64,
 ) -> Result<(), String> {
@@ -155,7 +154,6 @@ fn update_bookmark(
         &mut conn,
         bookmark_id,
         name.as_deref(),
-        link.as_deref(),
         description.as_deref(),
         url_key::now_ms(),
     )
@@ -164,35 +162,7 @@ fn update_bookmark(
 #[tauri::command]
 fn delete_bookmark(bookmark_id: i64) -> Result<i64, String> {
     let mut conn = db::connect_to_db().map_err(|e| e.to_string())?;
-    let now = url_key::now_ms();
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
-
-    let rows_affected = tx
-        .execute(
-            "UPDATE bookmarks SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL;",
-            params![now, bookmark_id],
-        )
-        .map_err(|e| e.to_string())? as i64;
-
-    if rows_affected > 0 {
-        // Browsers still holding this bookmark get it removed on the next write-back.
-        tx.execute(
-            "UPDATE bookmark_sources SET pending_delete = 1
-             WHERE bookmark_id = ?1 AND present = 1;",
-            params![bookmark_id],
-        )
-        .map_err(|e| e.to_string())?;
-
-        tx.execute(
-            "UPDATE folders SET updated_at = ?1
-             WHERE id = (SELECT folder_id FROM bookmarks WHERE id = ?2);",
-            params![now, bookmark_id],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok(rows_affected)
+    library::delete_bookmark(&mut conn, bookmark_id, url_key::now_ms())
 }
 
 #[tauri::command]
@@ -354,12 +324,16 @@ fn ensure_not_encrypted(conn: &rusqlite::Connection, source_id: i64) -> Result<(
     Ok(())
 }
 
+fn ensure_all_writable(conn: &rusqlite::Connection, source_ids: &[i64]) -> Result<(), String> {
+    source_ids
+        .iter()
+        .try_for_each(|source_id| ensure_not_encrypted(conn, *source_id))
+}
+
 #[tauri::command]
 fn set_folder_targets(folder_id: i64, source_ids: Vec<i64>) -> Result<(), String> {
     let mut conn = db::connect_to_db().map_err(|e| e.to_string())?;
-    for source_id in &source_ids {
-        ensure_not_encrypted(&conn, *source_id)?;
-    }
+    ensure_all_writable(&conn, &source_ids)?;
     library::set_folder_targets(&mut conn, folder_id, &source_ids)
 }
 
@@ -367,9 +341,7 @@ fn set_folder_targets(folder_id: i64, source_ids: Vec<i64>) -> Result<(), String
 #[tauri::command]
 fn set_library_targets(source_ids: Vec<i64>) -> Result<(), String> {
     let mut conn = db::connect_to_db().map_err(|e| e.to_string())?;
-    for source_id in &source_ids {
-        ensure_not_encrypted(&conn, *source_id)?;
-    }
+    ensure_all_writable(&conn, &source_ids)?;
     library::set_library_targets(&mut conn, &source_ids)
 }
 

@@ -51,6 +51,12 @@ pub fn upsert_sources(conn: &Connection, detected: &[DetectedSource]) -> Result<
     Ok(())
 }
 
+/// Folder paths are the names from the root joined with `/`, so a `/` or `\` inside a name is
+/// escaped with a backslash. Without it a folder called "a/b" would read as "a" holding "b".
+pub fn escape_segment(name: &str) -> String {
+    name.replace('\\', "\\\\").replace('/', "\\/")
+}
+
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub external_id: String,

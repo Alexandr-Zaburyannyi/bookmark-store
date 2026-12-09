@@ -14,7 +14,11 @@ import { useDisclosure } from '@mantine/hooks';
 import { modals } from '@mantine/modals';
 import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import useBookmarkStore from '../store/store';
-import { buildFolderTree, subtreeCounts } from '../helpers/helpers';
+import {
+  buildFolderTree,
+  isDeleted,
+  subtreeCounts,
+} from '../helpers/helpers';
 import {
   createFolder,
   deleteFolder,
@@ -192,7 +196,7 @@ const FolderSidebar = () => {
   const tree = useMemo(() => buildFolderTree(folders), [folders]);
   const counts = useMemo(() => subtreeCounts(folders), [folders]);
   const liveBookmarks = useMemo(
-    () => bookmarks.filter((bookmark) => bookmark.deletedAt == null),
+    () => bookmarks.filter((bookmark) => !isDeleted(bookmark)),
     [bookmarks]
   );
   const unfiledCount = useMemo(

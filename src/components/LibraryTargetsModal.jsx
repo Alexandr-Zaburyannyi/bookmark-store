@@ -2,7 +2,7 @@ import { Modal } from '@mantine/core';
 import { memo, useCallback } from 'react';
 import useBookmarkStore from '../store/store';
 import { setLibraryTargets, syncBookmarks } from '../services/bookmarkServices';
-import { TargetsForm } from './FolderTargetsModal';
+import TargetsForm from './TargetsForm';
 
 const DESCRIPTION =
   'Chosen browser profiles get your whole library, every folder plus Unfiled, ' +

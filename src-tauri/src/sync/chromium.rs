@@ -1,4 +1,4 @@
-use super::Entry;
+use super::{escape_segment, Entry};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -69,7 +69,7 @@ fn walk(node: &Value, path: &str, ancestor_ids: &[String], out: &mut Vec<Entry>)
             });
         }
         "folder" => {
-            let new_path = format!("{path}/{name}");
+            let new_path = format!("{path}/{}", escape_segment(name));
             let mut new_ancestors = ancestor_ids.to_vec();
             if let Some(guid) = node.get("guid").and_then(|v| v.as_str()) {
                 new_ancestors.push(guid.to_string());
@@ -161,5 +161,16 @@ mod tests {
     fn treats_a_zero_date_added_as_not_recorded() {
         let entries = parse(FIXTURE).unwrap();
         assert_eq!(entries[1].added_at, None);
+    }
+
+    #[test]
+    fn escapes_slashes_in_folder_names() {
+        let json = r#"{"roots":{"bookmark_bar":{"type":"folder","name":"Bookmarks bar","children":[
+            {"type":"folder","name":"a/b","children":[
+              {"type":"url","guid":"g","name":"x","url":"https://x.com","date_added":"0"}]}]}}}"#;
+
+        let entries = parse(json).unwrap();
+
+        assert_eq!(entries[0].folder_path, r"Bookmarks bar/a\/b");
     }
 }

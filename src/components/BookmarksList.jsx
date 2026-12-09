@@ -23,6 +23,7 @@ import {
   displayHost,
   folderOptions,
   groupSources,
+  isDeleted,
 } from '../helpers/helpers';
 import {
   deleteBookmark,
@@ -130,13 +131,13 @@ const openEditModal = (bookmark) => {
   });
 };
 
-const stillIn = (bookmark) =>
+const browsersHolding = (bookmark) =>
   groupSources(bookmark.sources ?? [])
     .filter((source) => source.present)
     .map((source) => source.label);
 
 const confirmDelete = (bookmark) => {
-  const browsers = stillIn(bookmark);
+  const browsers = browsersHolding(bookmark);
 
   modals.openConfirmModal({
     title: 'Delete bookmark',
@@ -237,14 +238,14 @@ const BookmarksList = ({ bookmarks }) => {
                     <Menu.Item onClick={() => openBookmark(bookmark)}>
                       Open link
                     </Menu.Item>
-                    {bookmark.deletedAt != null ? (
+                    {isDeleted(bookmark) ? (
                       <>
                         <Menu.Item onClick={() => restoreBookmark(bookmark)}>
                           Restore
                         </Menu.Item>
                         <Menu.Item
                           color='red'
-                          disabled={stillIn(bookmark).length > 0}
+                          disabled={browsersHolding(bookmark).length > 0}
                           onClick={() => confirmPurge(bookmark)}
                         >
                           Delete permanently
@@ -284,7 +285,7 @@ const BookmarksList = ({ bookmarks }) => {
                   {bookmark.description}
                 </Text>
               )}
-              {bookmark.deletedAt != null ? (
+              {isDeleted(bookmark) ? (
                 <>
                   <Badge
                     color='red'
@@ -293,12 +294,12 @@ const BookmarksList = ({ bookmarks }) => {
                   >
                     Deleted
                   </Badge>
-                  {stillIn(bookmark).length > 0 && (
+                  {browsersHolding(bookmark).length > 0 && (
                     <Text
                       size='xs'
                       c='dimmed'
                     >
-                      Still in: {stillIn(bookmark).join(', ')} (removed once
+                      Still in: {browsersHolding(bookmark).join(', ')} (removed once
                       closed)
                     </Text>
                   )}
