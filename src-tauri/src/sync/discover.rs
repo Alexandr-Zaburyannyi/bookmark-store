@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
@@ -56,7 +55,7 @@ pub fn detect() -> Vec<DetectedSource> {
         found.extend(detect_chromium(&root));
         found.extend(detect_mozilla(&root));
     }
-    dedupe_by_inode(found)
+    dedupe_by_file(found)
 }
 
 fn roots() -> Vec<Root> {
@@ -248,20 +247,28 @@ fn parse_ini_sections(contents: &str) -> Vec<IniSection> {
     sections
 }
 
-fn dedupe_by_inode(sources: Vec<DetectedSource>) -> Vec<DetectedSource> {
-    let mut seen: HashSet<(u64, u64)> = HashSet::new();
-    let mut out = Vec::new();
+/// Keeps one entry per file, so two paths to the same profile are listed once.
+fn dedupe_by_file(sources: Vec<DetectedSource>) -> Vec<DetectedSource> {
+    let mut seen: HashSet<String> = HashSet::new();
+    sources
+        .into_iter()
+        .filter(|source| match file_key(&source.path) {
+            Some(key) => seen.insert(key),
+            None => true,
+        })
+        .collect()
+}
 
-    for source in sources {
-        match fs::metadata(&source.path) {
-            Ok(meta) => {
-                if seen.insert((meta.dev(), meta.ino())) {
-                    out.push(source);
-                }
-            }
-            Err(_) => out.push(source),
-        }
-    }
+#[cfg(unix)]
+fn file_key(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).ok()?;
+    Some(format!("{}:{}", meta.dev(), meta.ino()))
+}
 
-    out
+#[cfg(not(unix))]
+fn file_key(path: &Path) -> Option<String> {
+    fs::canonicalize(path)
+        .ok()
+        .map(|resolved| resolved.to_string_lossy().into_owned())
 }

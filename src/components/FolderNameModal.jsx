@@ -1,4 +1,3 @@
-/** @format */
 import { Button, Modal, Stack, TextInput } from '@mantine/core';
 import { useForm } from '@mantine/form';
 import { memo, useEffect } from 'react';

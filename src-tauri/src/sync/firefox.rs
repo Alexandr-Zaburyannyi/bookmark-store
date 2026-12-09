@@ -2,6 +2,18 @@ use super::Entry;
 use rusqlite::{Connection, Result as SqliteResult};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+static SCRATCH_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Sets where Firefox's database is copied before it is read. This is the app's own data
+/// directory, not the shared temp dir, where another local user could plant files under the
+/// predictable copy names.
+pub fn set_scratch_dir(path: PathBuf) {
+    SCRATCH_DIR
+        .set(path)
+        .expect("set_scratch_dir called more than once");
+}
 
 const TREE_QUERY: &str = "
 WITH RECURSIVE tree(id, path) AS (
@@ -41,11 +53,17 @@ impl TempCopy {
 }
 
 fn copy_to_temp(path: &Path, source_id: i64) -> std::io::Result<TempCopy> {
-    let dir = std::env::temp_dir().join("bookmark-store");
-    fs::create_dir_all(&dir)?;
+    let dir = SCRATCH_DIR
+        .get()
+        .ok_or_else(|| std::io::Error::other("scratch directory is not set"))?;
+    fs::create_dir_all(dir)?;
 
     let db_path = dir.join(format!("places-{source_id}.sqlite"));
     let wal_path = dir.join(format!("places-{source_id}.sqlite-wal"));
+
+    // Clear what an interrupted run left behind, so the copy is written to a fresh file.
+    let _ = fs::remove_file(&db_path);
+    let _ = fs::remove_file(&wal_path);
 
     fs::copy(path, &db_path)?;
 

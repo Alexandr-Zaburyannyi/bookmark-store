@@ -1,4 +1,5 @@
 use super::{chromium_write, firefox_write, writable, FailedSource};
+use crate::db::TargetState;
 use crate::url_key::now_ms;
 use rusqlite::{params, Connection, Result};
 use serde::Serialize;
@@ -159,7 +160,7 @@ pub fn build_plan(conn: &Connection, source_id: i64) -> Result<Plan> {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, Option<i64>>(1)?,
-                row.get::<_, String>(2)?,
+                row.get::<_, TargetState>(2)?,
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<i64>>(4)?,
                 row.get::<_, Option<String>>(5)?,
@@ -169,7 +170,7 @@ pub fn build_plan(conn: &Connection, source_id: i64) -> Result<Plan> {
 
     for (target_id, folder_id, state, external_id, last_pushed_at, name) in targets {
         match (folder_id, name) {
-            (Some(folder_id), Some(name)) if state == "active" => {
+            (Some(folder_id), Some(name)) if state == TargetState::Active => {
                 let newest = subtree.get(&folder_id).copied().unwrap_or(0);
                 if is_out_of_date(last_pushed_at, newest) {
                     plan.publish.push(PublishOp {
@@ -394,6 +395,7 @@ pub fn apply_all(conn: &mut Connection) -> WriteBackSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::db;
 
     fn database() -> Connection {

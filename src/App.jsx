@@ -1,30 +1,25 @@
-import { useLayoutEffect, useMemo } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useDisclosure } from '@mantine/hooks';
 import { AppShell, Button, Flex, Group, Modal, Title } from '@mantine/core';
 import BookmarkForm from './components/BookmarkForm';
 import useBookmarkStore from './store/store.js';
-import {
-  loadFolders,
-  setBookmarks,
-  syncBookmarks,
-} from './services/bookmarkServices.js';
+import { loadLibrary, syncBookmarks } from './services/bookmarkServices.js';
 import BookmarkPage from './components/Bookmark.jsx';
 import SourcesDrawer from './components/SourcesDrawer.jsx';
 import SyncStatus from './components/SyncStatus.jsx';
 import FolderSidebar from './components/FolderSidebar.jsx';
+import { NAVBAR_WIDTH } from './config/config.js';
 
 const App = () => {
   const [opened, { open, close }] = useDisclosure(false);
   const [sourcesOpened, { open: openSources, close: closeSources }] =
     useDisclosure(false);
 
-  const setBookmarksStore = useBookmarkStore((state) => state.setBookmarks);
   const syncing = useBookmarkStore((state) => state.syncing);
 
-  useLayoutEffect(() => {
-    setBookmarks(setBookmarksStore).then(syncBookmarks);
-    loadFolders();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    // The stored library shows first, then sync brings in what the browsers changed.
+    loadLibrary().then(syncBookmarks);
   }, []);
 
   const memoizedButtons = useMemo(
@@ -59,7 +54,12 @@ const App = () => {
         justify='space-evenly'
         align='center'
       >
-        <Title order={2}>Welcome to your bookmark store!</Title>
+        <Title
+          order={2}
+          style={{ whiteSpace: 'nowrap' }}
+        >
+          Welcome to your bookmark store!
+        </Title>
         {memoizedButtons}
       </Flex>
     ),
@@ -88,7 +88,7 @@ const App = () => {
       <AppShell
         padding={0}
         header={{ height: 70 }}
-        navbar={{ width: 240, breakpoint: 'sm' }}
+        navbar={{ width: NAVBAR_WIDTH, breakpoint: 'sm' }}
       >
         <AppShell.Header>{memoizedFlex}</AppShell.Header>
         <AppShell.Navbar p='md'>

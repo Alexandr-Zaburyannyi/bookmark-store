@@ -23,10 +23,6 @@ dist-ssr
 *.sw?
 .claude
 
-# Million Lint
-.million
-
-# Lockfile, Claude Code guidance and planning docs
-pnpm-lock.yaml
+# Claude Code guidance and planning docs
 CLAUDE.md
 plans/

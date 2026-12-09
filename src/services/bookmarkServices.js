@@ -1,10 +1,21 @@
-import { invoke } from '@tauri-apps/api/tauri';
+import { invoke } from '@tauri-apps/api/core';
 import { notifications } from '@mantine/notifications';
 import useBookmarkStore from '../store/store';
 
-export const setBookmarks = async (setBookmarks) => {
+const refreshBookmarks = async () => {
   const bookmarks = await invoke('get_bookmarks');
-  setBookmarks(bookmarks);
+  useBookmarkStore.getState().setBookmarks(bookmarks);
+};
+
+// Runs an action and reports a failure as a notification; returns whether it succeeded.
+const runAction = async (title, action) => {
+  try {
+    await action();
+  } catch (error) {
+    notifications.show({ color: 'red', title, message: String(error) });
+    return false;
+  }
+  return true;
 };
 
 export const addBookmark = async ({ name, link, description, folderId }) => {
@@ -29,8 +40,7 @@ export const addBookmark = async ({ name, link, description, folderId }) => {
     return result;
   }
 
-  const store = useBookmarkStore.getState();
-  await setBookmarks(store.setBookmarks);
+  await refreshBookmarks();
   await loadFolders();
 
   const current = useBookmarkStore.getState();
@@ -52,6 +62,11 @@ export const addBookmark = async ({ name, link, description, folderId }) => {
   return result;
 };
 
+export const openBookmark = (bookmark) =>
+  runAction('Could not open link', () =>
+    invoke('open_link', { link: bookmark.link })
+  );
+
 export const loadFolders = async () => {
   const folders = await invoke('list_folders');
   const store = useBookmarkStore.getState();
@@ -66,46 +81,50 @@ export const loadFolders = async () => {
   }
 };
 
-const runFolderAction = async (title, action) => {
+// Shows the stored library at once, so a failed read is reported rather than left blank.
+export const loadLibrary = async () => {
   try {
-    await action();
+    await refreshBookmarks();
+    await loadFolders();
   } catch (error) {
-    notifications.show({ color: 'red', title, message: String(error) });
-    return false;
+    notifications.show({
+      color: 'red',
+      title: 'Could not load your bookmarks',
+      message: String(error),
+    });
   }
-  return true;
 };
 
 export const createFolder = (name, parentId = null) =>
-  runFolderAction('Could not create folder', async () => {
+  runAction('Could not create folder', async () => {
     await invoke('create_folder', { name, parentId });
     await loadFolders();
   });
 
 export const renameFolder = (folderId, name) =>
-  runFolderAction('Could not rename folder', async () => {
+  runAction('Could not rename folder', async () => {
     await invoke('rename_folder', { folderId, name });
     await loadFolders();
   });
 
 export const deleteFolder = (folderId) =>
-  runFolderAction('Could not delete folder', async () => {
+  runAction('Could not delete folder', async () => {
     await invoke('delete_folder', { folderId });
-    await setBookmarks(useBookmarkStore.getState().setBookmarks);
+    await refreshBookmarks();
     await loadFolders();
   });
 
 export const setFolderTargets = (folderId, sourceIds) =>
-  runFolderAction('Could not update browsers for folder', async () => {
+  runAction('Could not update browsers for folder', async () => {
     await invoke('set_folder_targets', { folderId, sourceIds });
     await loadFolders();
     await loadSources();
   });
 
 export const moveBookmark = (bookmarkId, folderId) =>
-  runFolderAction('Could not move bookmark', async () => {
+  runAction('Could not move bookmark', async () => {
     await invoke('move_bookmark', { bookmarkId, folderId });
-    await setBookmarks(useBookmarkStore.getState().setBookmarks);
+    await refreshBookmarks();
     await loadFolders();
   });
 
@@ -182,13 +201,20 @@ export const syncBookmarks = async () => {
   inflight = (async () => {
     try {
       const summary = await invoke('sync_bookmarks');
-      await setBookmarks(store.setBookmarks);
+      await refreshBookmarks();
       await loadSources();
       await loadFolders();
       store.setLastSync({ ...summary, at: Date.now() });
       notifySyncResult(summary);
       notifyWriteBack(summary.writeBack);
       return summary;
+    } catch (error) {
+      notifications.show({
+        color: 'red',
+        title: 'Sync failed',
+        message: String(error),
+      });
+      return null;
     } finally {
       store.setSyncing(false);
       inflight = null;
@@ -199,18 +225,55 @@ export const syncBookmarks = async () => {
 };
 
 export const deleteBookmark = async (bookmark) => {
-  const store = useBookmarkStore.getState();
-  store.removeBookmark(bookmark.id);
+  await runAction('Could not delete bookmark', () =>
+    invoke('delete_bookmark', { bookmarkId: bookmark.id })
+  );
+  await refreshBookmarks();
+  await loadFolders();
+};
 
-  try {
-    await invoke('delete_bookmark', { bookmarkId: bookmark.id });
-    await loadFolders();
-  } catch (error) {
-    notifications.show({
-      color: 'red',
-      title: 'Could not delete bookmark',
-      message: String(error),
-    });
-    await setBookmarks(store.setBookmarks);
+export const restoreBookmark = async (bookmark) => {
+  const restored = await runAction('Could not restore bookmark', () =>
+    invoke('restore_bookmark', { bookmarkId: bookmark.id })
+  );
+  if (!restored) {
+    return;
   }
+
+  await refreshBookmarks();
+  await loadFolders();
+  notifications.show({
+    color: 'green',
+    message: `Restored “${bookmark.name}”`,
+  });
+};
+
+export const purgeBookmark = async (bookmark) => {
+  const purged = await runAction('Could not delete bookmark', () =>
+    invoke('purge_bookmark', { bookmarkId: bookmark.id })
+  );
+  if (!purged) {
+    return;
+  }
+
+  await refreshBookmarks();
+  notifications.show({
+    color: 'green',
+    message: `Deleted “${bookmark.name}” permanently`,
+  });
+};
+
+// Only the name and description can change here. Sync matches a browser's copy by its link, so
+// a changed link would bring the old one back as a new bookmark on the next sync.
+export const updateBookmark = async (bookmark, { name, description }) => {
+  const saved = await runAction('Could not save bookmark', () =>
+    invoke('update_bookmark', { bookmarkId: bookmark.id, name, description })
+  );
+  if (!saved) {
+    return false;
+  }
+
+  await refreshBookmarks();
+  notifications.show({ color: 'green', message: `Saved “${name}”` });
+  return true;
 };

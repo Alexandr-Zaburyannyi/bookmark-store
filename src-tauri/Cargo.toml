@@ -1,23 +1,27 @@
 [package]
 name = "bookmark-store"
 version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
+description = "A local library of the bookmarks from every browser on this machine"
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [build-dependencies]
-tauri-build = { version = "1", features = [] }
+tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "1", features = ["shell-open"] }
+tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = "0.29"
+rusqlite = "0.40"
 url = "2"
 uuid = { version = "1.26.1", features = ["v4"] }
-md-5 = "0.10"
+md-5 = "0.11"
+tauri-plugin-opener = "2"
+
+[lib]
+name = "bookmark_store_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
 # This feature is used for production builds or when a dev server is not specified, DO NOT REMOVE!!

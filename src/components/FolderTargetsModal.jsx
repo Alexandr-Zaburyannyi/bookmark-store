@@ -1,4 +1,3 @@
-/** @format */
 import { Button, Checkbox, Modal, Stack, Text, Tooltip } from '@mantine/core';
 import { memo, useEffect, useState } from 'react';
 import useBookmarkStore from '../store/store';
