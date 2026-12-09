@@ -1,44 +1,19 @@
 use rusqlite::params;
 use serde::Serialize;
-use std::collections::HashMap;
 use tauri::Manager;
 use tauri_plugin_opener::OpenerExt;
 mod db;
 mod library;
+mod queries;
 mod sync;
 mod url_key;
-
-use sync::writeback::{is_library_out_of_date, is_out_of_date, library_hash, subtree_updated_at};
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct BookmarkSourceDto {
-    source_id: i64,
-    browser: String,
-    profile: String,
-    folder_path: String,
-    present: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct BookmarkDto {
-    id: i64,
-    name: String,
-    link: String,
-    description: String,
-    created_at: i64,
-    folder_id: Option<i64>,
-    deleted_at: Option<i64>,
-    sources: Vec<BookmarkSourceDto>,
-}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AddBookmarkResult {
     id: i64,
     name: String,
-    outcome: String,
+    outcome: db::AddOutcome,
 }
 
 #[tauri::command]
@@ -68,79 +43,13 @@ fn add_bookmark(
     )
     .map_err(|e| e.to_string())?;
 
-    Ok(AddBookmarkResult {
-        id,
-        name,
-        outcome: outcome.as_str().to_string(),
-    })
+    Ok(AddBookmarkResult { id, name, outcome })
 }
 
 #[tauri::command]
-fn get_bookmarks() -> Result<Vec<BookmarkDto>, String> {
+fn get_bookmarks() -> Result<Vec<queries::BookmarkDto>, String> {
     let conn = db::connect_to_db().map_err(|e| e.to_string())?;
-
-    let mut sources_by_bookmark: HashMap<i64, Vec<BookmarkSourceDto>> = HashMap::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT bs.bookmark_id, bs.source_id, s.browser, s.profile, bs.folder_path, bs.present
-                 FROM bookmark_sources bs
-                 JOIN sources s ON s.id = bs.source_id;",
-            )
-            .map_err(|e| e.to_string())?;
-
-        let rows = stmt
-            .query_map([], |row| {
-                let bookmark_id: i64 = row.get(0)?;
-                Ok((
-                    bookmark_id,
-                    BookmarkSourceDto {
-                        source_id: row.get(1)?,
-                        browser: row.get(2)?,
-                        profile: row.get(3)?,
-                        folder_path: sync::folders::display_path(&row.get::<_, String>(4)?),
-                        present: row.get::<_, i64>(5)? != 0,
-                    },
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-
-        for row in rows {
-            let (bookmark_id, source) = row.map_err(|e| e.to_string())?;
-            sources_by_bookmark
-                .entry(bookmark_id)
-                .or_default()
-                .push(source);
-        }
-    }
-
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, name, link, description, created_at, folder_id, deleted_at
-             FROM bookmarks
-             ORDER BY created_at DESC, id DESC;",
-        )
-        .map_err(|e| e.to_string())?;
-
-    let bookmarks = stmt
-        .query_map([], |row| {
-            let id: i64 = row.get(0)?;
-            Ok(BookmarkDto {
-                id,
-                name: row.get(1)?,
-                link: row.get(2)?,
-                description: row.get(3)?,
-                created_at: row.get(4)?,
-                folder_id: row.get(5)?,
-                deleted_at: row.get(6)?,
-                sources: sources_by_bookmark.remove(&id).unwrap_or_default(),
-            })
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<BookmarkDto>, _>>()
-        .map_err(|e| e.to_string())?;
-
-    Ok(bookmarks)
+    queries::bookmarks(&conn).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -202,106 +111,18 @@ fn open_link(app: tauri::AppHandle, link: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct FolderTargetDto {
-    source_id: i64,
-    state: String,
-    last_pushed_at: Option<i64>,
-    last_error: Option<String>,
-    out_of_date: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct FolderDto {
-    id: i64,
-    name: String,
-    parent_id: Option<i64>,
-    position: i64,
-    bookmark_count: i64,
-    targets: Vec<FolderTargetDto>,
-}
-
-fn load_folders(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<FolderDto>> {
-    let subtree = subtree_updated_at(conn)?;
-
-    let mut targets_by_folder: HashMap<i64, Vec<FolderTargetDto>> = HashMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT folder_id, source_id, state, last_pushed_at, last_error
-             FROM folder_targets WHERE folder_id IS NOT NULL ORDER BY source_id;",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-            ))
-        })?;
-        for row in rows {
-            let (folder_id, source_id, state, last_pushed_at, last_error) = row?;
-            let out_of_date = is_out_of_date(
-                last_pushed_at,
-                subtree.get(&folder_id).copied().unwrap_or(0),
-            );
-            targets_by_folder
-                .entry(folder_id)
-                .or_default()
-                .push(FolderTargetDto {
-                    source_id,
-                    state,
-                    last_pushed_at,
-                    last_error,
-                    out_of_date,
-                });
-        }
-    }
-
-    let mut stmt = conn.prepare(
-        "SELECT f.id, f.name, f.parent_id, f.position,
-                (SELECT COUNT(*) FROM bookmarks b
-                 WHERE b.folder_id = f.id AND b.deleted_at IS NULL)
-         FROM folders f
-         ORDER BY f.position, f.id;",
-    )?;
-
-    let folders = stmt
-        .query_map([], |row| {
-            Ok(FolderDto {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                parent_id: row.get(2)?,
-                position: row.get(3)?,
-                bookmark_count: row.get(4)?,
-                targets: Vec::new(),
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<FolderDto>>>()?;
-
-    Ok(folders
-        .into_iter()
-        .map(|mut folder| {
-            folder.targets = targets_by_folder.remove(&folder.id).unwrap_or_default();
-            folder
-        })
-        .collect())
-}
-
 #[tauri::command]
-fn list_folders() -> Result<Vec<FolderDto>, String> {
+fn list_folders() -> Result<Vec<queries::FolderDto>, String> {
     let conn = db::connect_to_db().map_err(|e| e.to_string())?;
-    load_folders(&conn).map_err(|e| e.to_string())
+    queries::folders(&conn).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn create_folder(name: String, parent_id: Option<i64>) -> Result<FolderDto, String> {
+fn create_folder(name: String, parent_id: Option<i64>) -> Result<queries::FolderDto, String> {
     let conn = db::connect_to_db().map_err(|e| e.to_string())?;
     let id = library::create_folder(&conn, &name, parent_id, url_key::now_ms())?;
 
-    load_folders(&conn)
+    queries::folders(&conn)
         .map_err(|e| e.to_string())?
         .into_iter()
         .find(|folder| folder.id == id)
@@ -363,139 +184,14 @@ fn move_bookmark(bookmark_id: i64, folder_id: Option<i64>) -> Result<(), String>
     library::move_bookmark(&mut conn, bookmark_id, folder_id, url_key::now_ms())
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SourceDto {
-    id: i64,
-    browser: String,
-    profile: String,
-    family: String,
-    path: String,
-    last_synced_at: Option<i64>,
-    last_error: Option<String>,
-    present_count: i64,
-    removed_count: i64,
-    writability: String,
-    pending_count: i64,
-    sends_library: bool,
-}
-
-/// Changes waiting to be written to this source's browser: bookmark deletes plus
-/// folder targets that are being removed, orphaned, or out of date.
-fn pending_count(
-    conn: &rusqlite::Connection,
-    source_id: i64,
-    subtree: &HashMap<i64, i64>,
-    library_hash: &str,
-) -> rusqlite::Result<i64> {
-    let mut count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM bookmark_sources
-         WHERE source_id = ?1 AND pending_delete = 1 AND present = 1;",
-        params![source_id],
-        |row| row.get(0),
-    )?;
-
-    let mut stmt = conn.prepare(
-        "SELECT folder_id, state, last_pushed_at, kind, pushed_hash
-         FROM folder_targets WHERE source_id = ?1;",
-    )?;
-    let rows = stmt.query_map(params![source_id], |row| {
-        Ok((
-            row.get::<_, Option<i64>>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, Option<i64>>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, Option<String>>(4)?,
-        ))
-    })?;
-    for row in rows {
-        let (folder_id, state, last_pushed_at, kind, pushed_hash) = row?;
-        let pending = match folder_id {
-            _ if state == "remove" => true,
-            None if kind == "library" => {
-                is_library_out_of_date(last_pushed_at, pushed_hash.as_deref(), library_hash)
-            }
-            None => true,
-            Some(id) => is_out_of_date(last_pushed_at, subtree.get(&id).copied().unwrap_or(0)),
-        };
-        if pending {
-            count += 1;
-        }
-    }
-    Ok(count)
-}
-
 #[tauri::command]
-fn list_sources() -> Result<Vec<SourceDto>, String> {
+fn list_sources() -> Result<Vec<queries::SourceDto>, String> {
     let conn = db::connect_to_db().map_err(|e| e.to_string())?;
 
     let detected = sync::discover::detect();
     sync::upsert_sources(&conn, &detected).map_err(|e| e.to_string())?;
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT
-               s.id, s.browser, s.profile, s.family, s.path, s.last_synced_at, s.last_error,
-               COALESCE(SUM(CASE WHEN bs.present = 1 THEN 1 ELSE 0 END), 0) AS present_count,
-               COALESCE(SUM(CASE WHEN bs.present = 0 THEN 1 ELSE 0 END), 0) AS removed_count
-             FROM sources s
-             LEFT JOIN bookmark_sources bs ON bs.source_id = s.id
-             GROUP BY s.id
-             ORDER BY s.browser, s.profile;",
-        )
-        .map_err(|e| e.to_string())?;
-
-    let sources = stmt
-        .query_map([], |row| {
-            Ok(SourceDto {
-                id: row.get(0)?,
-                browser: row.get(1)?,
-                profile: row.get(2)?,
-                family: row.get(3)?,
-                path: row.get(4)?,
-                last_synced_at: row.get(5)?,
-                last_error: row.get(6)?,
-                present_count: row.get(7)?,
-                removed_count: row.get(8)?,
-                writability: String::new(),
-                pending_count: 0,
-                sends_library: false,
-            })
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<SourceDto>, _>>()
-        .map_err(|e| e.to_string())?;
-
-    let subtree = subtree_updated_at(&conn).map_err(|e| e.to_string())?;
-    let library_hash = library_hash(&conn).map_err(|e| e.to_string())?;
-
-    let mut library_sources: Vec<i64> = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT source_id FROM folder_targets WHERE kind = 'library' AND state = 'active';",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |row| row.get(0))
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        rows
-    };
-    library_sources.sort_unstable();
-
-    let mut sources = sources;
-    for source in &mut sources {
-        source.writability =
-            sync::writable::check(&source.family, std::path::Path::new(&source.path))
-                .as_str()
-                .to_string();
-        source.pending_count =
-            pending_count(&conn, source.id, &subtree, &library_hash).map_err(|e| e.to_string())?;
-        source.sends_library = library_sources.binary_search(&source.id).is_ok();
-    }
-
-    Ok(sources)
+    queries::sources(&conn).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

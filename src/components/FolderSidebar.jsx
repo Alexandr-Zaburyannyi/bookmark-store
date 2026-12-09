@@ -12,9 +12,18 @@ import {
 } from '@mantine/core';
 import { useDisclosure } from '@mantine/hooks';
 import { modals } from '@mantine/modals';
-import { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  createContext,
+  memo,
+  useCallback,
+  useEffect,
+  use,
+  useMemo,
+  useState,
+} from 'react';
 import useBookmarkStore from '../store/store';
 import {
+  ancestorIds,
   buildFolderTree,
   isDeleted,
   subtreeCounts,
@@ -57,18 +66,21 @@ const publishedTo = (folder, browsersBySource) => {
   return browsers.length > 0 ? `In: ${browsers.join(', ')}` : undefined;
 };
 
-const FolderNode = ({
-  folder,
-  selectedFolder,
-  openFolders,
-  counts,
-  onSelect,
-  onToggle,
-  onRename,
-  onAddChild,
-  onPublish,
-  browsersBySource,
-}) => {
+// What every node of the tree needs, so the nodes take only their folder as a prop.
+const FolderTreeContext = createContext(null);
+
+const FolderNode = ({ folder }) => {
+  const {
+    selectedFolder,
+    openFolders,
+    counts,
+    onSelect,
+    onToggle,
+    onRename,
+    onAddChild,
+    onPublish,
+    browsersBySource,
+  } = use(FolderTreeContext);
   const hasChildren = folder.children.length > 0;
   const isOpen = openFolders.includes(folder.id);
 
@@ -162,15 +174,6 @@ const FolderNode = ({
             <FolderNode
               key={child.id}
               folder={child}
-              selectedFolder={selectedFolder}
-              openFolders={openFolders}
-              counts={counts}
-              onSelect={onSelect}
-              onToggle={onToggle}
-              onRename={onRename}
-              onAddChild={onAddChild}
-              onPublish={onPublish}
-              browsersBySource={browsersBySource}
             />
           ))}
         </Box>
@@ -225,12 +228,7 @@ const FolderSidebar = () => {
       return;
     }
     const { folders: current } = useBookmarkStore.getState();
-    let parentId = current.find((folder) => folder.id === selectedFolder)
-      ?.parentId;
-    while (parentId != null) {
-      openFolder(parentId);
-      parentId = current.find((folder) => folder.id === parentId)?.parentId;
-    }
+    ancestorIds(current, selectedFolder).forEach(openFolder);
   }, [selectedFolder, openFolder]);
 
   const closeModal = useCallback(() => setEditing(null), []);
@@ -254,6 +252,30 @@ const FolderSidebar = () => {
       }
     },
     [editing]
+  );
+
+  const treeContext = useMemo(
+    () => ({
+      selectedFolder,
+      openFolders,
+      counts,
+      browsersBySource,
+      onSelect: setSelectedFolder,
+      onToggle: toggleFolder,
+      onRename: openRename,
+      onAddChild: openCreate,
+      onPublish: (target) => setPublishing(target.id),
+    }),
+    [
+      selectedFolder,
+      openFolders,
+      counts,
+      browsersBySource,
+      setSelectedFolder,
+      toggleFolder,
+      openRename,
+      openCreate,
+    ]
   );
 
   const modalTitle =
@@ -312,21 +334,14 @@ const FolderSidebar = () => {
               </Badge>
             }
           />
-          {tree.map((folder) => (
-            <FolderNode
-              key={folder.id}
-              folder={folder}
-              selectedFolder={selectedFolder}
-              openFolders={openFolders}
-              counts={counts}
-              onSelect={setSelectedFolder}
-              onToggle={toggleFolder}
-              onRename={openRename}
-              onAddChild={openCreate}
-              onPublish={(target) => setPublishing(target.id)}
-              browsersBySource={browsersBySource}
-            />
-          ))}
+          <FolderTreeContext value={treeContext}>
+            {tree.map((folder) => (
+              <FolderNode
+                key={folder.id}
+                folder={folder}
+              />
+            ))}
+          </FolderTreeContext>
         </div>
       </ScrollArea>
 

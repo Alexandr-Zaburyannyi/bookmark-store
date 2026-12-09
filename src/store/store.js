@@ -45,11 +45,10 @@ const useBookmarkStore = create(
     {
       name: 'bookmark-store-ui',
       partialize: (state) => ({ openFolders: state.openFolders }),
+      // Only the ids are kept; anything else in storage is ignored.
       merge: (persisted, current) => ({
         ...current,
-        openFolders: Array.isArray(persisted?.openFolders)
-          ? persisted.openFolders.filter(Number.isInteger)
-          : [],
+        openFolders: [persisted?.openFolders ?? []].flat().filter(Number.isInteger),
       }),
     }
   )

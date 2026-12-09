@@ -128,6 +128,18 @@ const groupByParent = (folders) => {
   return byParent;
 };
 
+// The parents of a folder, nearest first, up to the top-level folder.
+export const ancestorIds = (folders, folderId) => {
+  const parentOf = new Map(folders.map((folder) => [folder.id, folder.parentId]));
+  const ids = [];
+  let parentId = parentOf.get(folderId);
+  while (parentId != null) {
+    ids.push(parentId);
+    parentId = parentOf.get(parentId);
+  }
+  return ids;
+};
+
 export const subtreeIds = (folders, folderId) => {
   const byParent = groupByParent(folders);
   const ids = new Set();

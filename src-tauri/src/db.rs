@@ -1,4 +1,6 @@
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
 use rusqlite::{params, Connection, OptionalExtension, Result};
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -218,19 +220,49 @@ fn migration_006_drop_relevant(tx: &rusqlite::Transaction) -> Result<()> {
     tx.execute_batch("ALTER TABLE bookmarks DROP COLUMN relevant;")
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum AddOutcome {
     Added,
     Restored,
     Exists,
 }
 
-impl AddOutcome {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            AddOutcome::Added => "added",
-            AddOutcome::Restored => "restored",
-            AddOutcome::Exists => "exists",
+/// `folder_targets.state`: whether a browser should hold the folder, or lose it on the next write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetState {
+    Active,
+    Remove,
+}
+
+/// `folder_targets.kind`: one top-level folder, or the whole library as one folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    Folder,
+    Library,
+}
+
+impl FromSql for TargetState {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        match value.as_str()? {
+            "active" => Ok(TargetState::Active),
+            "remove" => Ok(TargetState::Remove),
+            other => Err(FromSqlError::Other(
+                format!("unknown target state {other:?}").into(),
+            )),
+        }
+    }
+}
+
+impl FromSql for TargetKind {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        match value.as_str()? {
+            "folder" => Ok(TargetKind::Folder),
+            "library" => Ok(TargetKind::Library),
+            other => Err(FromSqlError::Other(
+                format!("unknown target kind {other:?}").into(),
+            )),
         }
     }
 }
