@@ -17,7 +17,7 @@ import { modals } from '@mantine/modals';
 import { memo, useMemo, useState } from 'react';
 import useBookmarkStore from '../store/store';
 import { AnimatePresence, motion } from 'motion/react';
-import { CARD_HEIGHT, cardMotionStyle } from '../config/config';
+import { cardMotionStyle } from '../config/config';
 import {
   bookmarkStatus,
   displayHost,
@@ -193,7 +193,7 @@ const BookmarksList = ({ bookmarks }) => {
           whileHover={{ scale: 1.01 }}
         >
           <Card
-            h={CARD_HEIGHT}
+            h='100%'
             shadow='sm'
             padding='lg'
             radius='md'

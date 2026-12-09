@@ -106,6 +106,12 @@ const BookmarkPage = () => {
     Math.floor((gridHeight + GRID_GAP) / (CARD_HEIGHT + GRID_GAP))
   );
   const itemsPerPage = columns * rows;
+  // Rows share the measured height evenly, so the leftover from the floor above goes into the
+  // cards instead of an empty strip under the grid. Never shorter than CARD_HEIGHT.
+  const rowHeight = Math.max(
+    CARD_HEIGHT,
+    Math.floor((gridHeight + GRID_GAP) / rows - GRID_GAP)
+  );
 
   const { pagination, currentBookmarks, totalPages } = usePaginate(
     totalItems,
@@ -181,6 +187,7 @@ const BookmarkPage = () => {
             <SimpleGrid
               cols={columns}
               spacing={GRID_GAP}
+              style={{ gridAutoRows: rowHeight }}
             >
               <BookmarksList bookmarks={currentBookmarks} />
             </SimpleGrid>
@@ -197,6 +204,7 @@ const BookmarkPage = () => {
     [
       currentBookmarks,
       columns,
+      rowHeight,
       gridRef,
       pagination.active,
       totalPages,
