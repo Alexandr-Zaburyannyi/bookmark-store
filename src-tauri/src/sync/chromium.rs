@@ -1,4 +1,4 @@
-use super::{escape_segment, Entry};
+use super::Entry;
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -14,27 +14,16 @@ fn parse(contents: &str) -> Result<Vec<Entry>, String> {
         .get("roots")
         .ok_or_else(|| "missing \"roots\" key".to_string())?;
 
-    // Root names are localised in the file, so use fixed ones that match Firefox's roots.
     let mut entries = Vec::new();
-    for (key, root_name) in [
-        ("bookmark_bar", "Bookmarks bar"),
-        ("other", "Other bookmarks"),
-        ("synced", "Mobile bookmarks"),
-    ] {
-        if let Some(children) = roots
-            .get(key)
-            .and_then(|node| node.get("children"))
-            .and_then(|v| v.as_array())
-        {
-            for child in children {
-                walk(child, root_name, &[], &mut entries);
-            }
+    for key in ["bookmark_bar", "other", "synced"] {
+        if let Some(node) = roots.get(key) {
+            walk(node, "", &mut entries);
         }
     }
     Ok(entries)
 }
 
-fn walk(node: &Value, path: &str, ancestor_ids: &[String], out: &mut Vec<Entry>) {
+fn walk(node: &Value, path: &str, out: &mut Vec<Entry>) {
     let node_type = node.get("type").and_then(|v| v.as_str()).unwrap_or("");
     let name = node.get("name").and_then(|v| v.as_str()).unwrap_or("");
 
@@ -64,19 +53,18 @@ fn walk(node: &Value, path: &str, ancestor_ids: &[String], out: &mut Vec<Entry>)
                 title,
                 url: url.to_string(),
                 folder_path: path.to_string(),
-                folder_ids: ancestor_ids.to_vec(),
                 added_at,
             });
         }
         "folder" => {
-            let new_path = format!("{path}/{}", escape_segment(name));
-            let mut new_ancestors = ancestor_ids.to_vec();
-            if let Some(guid) = node.get("guid").and_then(|v| v.as_str()) {
-                new_ancestors.push(guid.to_string());
-            }
+            let new_path = if path.is_empty() {
+                name.to_string()
+            } else {
+                format!("{path}/{name}")
+            };
             if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
                 for child in children {
-                    walk(child, &new_path, &new_ancestors, out);
+                    walk(child, &new_path, out);
                 }
             }
         }
@@ -161,16 +149,5 @@ mod tests {
     fn treats_a_zero_date_added_as_not_recorded() {
         let entries = parse(FIXTURE).unwrap();
         assert_eq!(entries[1].added_at, None);
-    }
-
-    #[test]
-    fn escapes_slashes_in_folder_names() {
-        let json = r#"{"roots":{"bookmark_bar":{"type":"folder","name":"Bookmarks bar","children":[
-            {"type":"folder","name":"a/b","children":[
-              {"type":"url","guid":"g","name":"x","url":"https://x.com","date_added":"0"}]}]}}}"#;
-
-        let entries = parse(json).unwrap();
-
-        assert_eq!(entries[0].folder_path, r"Bookmarks bar/a\/b");
     }
 }

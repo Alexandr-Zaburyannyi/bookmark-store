@@ -10,7 +10,6 @@ import {
   Stack,
   Text,
 } from '@mantine/core';
-import { useDisclosure } from '@mantine/hooks';
 import { modals } from '@mantine/modals';
 import {
   createContext,
@@ -35,7 +34,6 @@ import {
 } from '../services/bookmarkServices';
 import FolderNameModal from './FolderNameModal';
 import FolderTargetsModal from './FolderTargetsModal';
-import LibraryTargetsModal from './LibraryTargetsModal';
 
 const confirmDeleteFolder = (folder) => {
   modals.openConfirmModal({
@@ -209,8 +207,6 @@ const FolderSidebar = () => {
 
   const sources = useBookmarkStore((state) => state.sources);
   const [publishing, setPublishing] = useState(null);
-  const [libraryOpened, { open: openLibrary, close: closeLibrary }] =
-    useDisclosure(false);
 
   const browsersBySource = useMemo(
     () => new Map(sources.map((source) => [source.id, source.browser])),
@@ -296,12 +292,6 @@ const FolderSidebar = () => {
       >
         New folder
       </Button>
-      <Button
-        variant='subtle'
-        onClick={openLibrary}
-      >
-        Send everything to browsers…
-      </Button>
 
       <ScrollArea
         type='auto'
@@ -348,11 +338,6 @@ const FolderSidebar = () => {
       <FolderTargetsModal
         folder={publishingFolder}
         onClose={() => setPublishing(null)}
-      />
-
-      <LibraryTargetsModal
-        opened={libraryOpened}
-        onClose={closeLibrary}
       />
 
       <FolderNameModal

@@ -1,11 +1,9 @@
 //! The read side: what the window shows. Each function turns rows into the structs the frontend
 //! receives, so lib.rs only opens the database and calls them.
 
-use crate::db::{TargetKind, TargetState};
+use crate::db::TargetState;
 use crate::sync;
-use crate::sync::writeback::{
-    is_library_out_of_date, is_out_of_date, library_hash, subtree_updated_at,
-};
+use crate::sync::writeback::{is_out_of_date, subtree_updated_at};
 use rusqlite::{params, Connection, Result};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -48,7 +46,7 @@ pub fn bookmarks(conn: &Connection) -> Result<Vec<BookmarkDto>> {
                 source_id: row.get(1)?,
                 browser: row.get(2)?,
                 profile: row.get(3)?,
-                folder_path: sync::folders::display_path(&row.get::<_, String>(4)?),
+                folder_path: row.get(4)?,
                 present: row.get::<_, i64>(5)? != 0,
             },
         ))
@@ -177,17 +175,11 @@ pub struct SourceDto {
     removed_count: i64,
     writability: String,
     pending_count: i64,
-    sends_library: bool,
 }
 
 /// Changes waiting to be written to this source's browser: bookmark deletes plus
 /// folder targets that are being removed, orphaned, or out of date.
-fn pending_count(
-    conn: &Connection,
-    source_id: i64,
-    subtree: &HashMap<i64, i64>,
-    library_hash: &str,
-) -> Result<i64> {
+fn pending_count(conn: &Connection, source_id: i64, subtree: &HashMap<i64, i64>) -> Result<i64> {
     let mut count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM bookmark_sources
          WHERE source_id = ?1 AND pending_delete = 1 AND present = 1;",
@@ -196,7 +188,7 @@ fn pending_count(
     )?;
 
     let mut stmt = conn.prepare(
-        "SELECT folder_id, state, last_pushed_at, kind, pushed_hash
+        "SELECT folder_id, state, last_pushed_at
          FROM folder_targets WHERE source_id = ?1;",
     )?;
     let rows = stmt.query_map(params![source_id], |row| {
@@ -204,17 +196,12 @@ fn pending_count(
             row.get::<_, Option<i64>>(0)?,
             row.get::<_, TargetState>(1)?,
             row.get::<_, Option<i64>>(2)?,
-            row.get::<_, TargetKind>(3)?,
-            row.get::<_, Option<String>>(4)?,
         ))
     })?;
     for row in rows {
-        let (folder_id, state, last_pushed_at, kind, pushed_hash) = row?;
+        let (folder_id, state, last_pushed_at) = row?;
         let pending = match folder_id {
             _ if state == TargetState::Remove => true,
-            None if kind == TargetKind::Library => {
-                is_library_out_of_date(last_pushed_at, pushed_hash.as_deref(), library_hash)
-            }
             None => true,
             Some(id) => is_out_of_date(last_pushed_at, subtree.get(&id).copied().unwrap_or(0)),
         };
@@ -229,14 +216,6 @@ fn pending_count(
 /// the detected sources first.
 pub fn sources(conn: &Connection) -> Result<Vec<SourceDto>> {
     let subtree = subtree_updated_at(conn)?;
-    let library_hash = library_hash(conn)?;
-
-    let mut stmt = conn.prepare(
-        "SELECT source_id FROM folder_targets WHERE kind = 'library' AND state = 'active';",
-    )?;
-    let sends_library = stmt
-        .query_map([], |row| row.get::<_, i64>(0))?
-        .collect::<Result<Vec<_>>>()?;
 
     let mut stmt = conn.prepare(
         "SELECT
@@ -281,8 +260,7 @@ pub fn sources(conn: &Connection) -> Result<Vec<SourceDto>> {
                     writability: sync::writable::check(&family, Path::new(&path))
                         .as_str()
                         .to_string(),
-                    pending_count: pending_count(conn, id, &subtree, &library_hash)?,
-                    sends_library: sends_library.contains(&id),
+                    pending_count: pending_count(conn, id, &subtree)?,
                     id,
                     browser,
                     profile,

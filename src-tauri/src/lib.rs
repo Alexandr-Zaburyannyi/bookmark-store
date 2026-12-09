@@ -155,14 +155,6 @@ fn set_folder_targets(folder_id: i64, source_ids: Vec<i64>) -> Result<(), String
     library::set_folder_targets(&mut conn, folder_id, &source_ids)
 }
 
-/// Chooses the browser profiles that get the whole library as one "Bookmark Store" folder.
-#[tauri::command]
-fn set_library_targets(source_ids: Vec<i64>) -> Result<(), String> {
-    let mut conn = db::connect_to_db().map_err(|e| e.to_string())?;
-    ensure_all_writable(&conn, &source_ids)?;
-    library::set_library_targets(&mut conn, &source_ids)
-}
-
 #[tauri::command]
 fn rename_folder(folder_id: i64, name: String) -> Result<(), String> {
     let conn = db::connect_to_db().map_err(|e| e.to_string())?;
@@ -221,7 +213,6 @@ pub fn run() {
             delete_folder,
             move_bookmark,
             set_folder_targets,
-            set_library_targets,
             list_sources,
             sync_bookmarks
         ])

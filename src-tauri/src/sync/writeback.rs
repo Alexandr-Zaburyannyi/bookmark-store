@@ -1,7 +1,6 @@
 use super::{chromium_write, firefox_write, writable, FailedSource};
-use crate::db::{TargetKind, TargetState};
+use crate::db::TargetState;
 use crate::url_key::now_ms;
-use md5::{Digest, Md5};
 use rusqlite::{params, Connection, Result};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -11,8 +10,6 @@ use std::sync::OnceLock;
 
 static BACKUP_DIR: OnceLock<PathBuf> = OnceLock::new();
 const BACKUPS_KEPT: usize = 10;
-/// The browser folder a library target publishes into.
-pub const LIBRARY_FOLDER_NAME: &str = "Bookmark Store";
 
 pub fn set_backup_dir(path: PathBuf) {
     BACKUP_DIR
@@ -20,7 +17,7 @@ pub fn set_backup_dir(path: PathBuf) {
         .expect("set_backup_dir called more than once");
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesiredNode {
     Folder {
         name: String,
@@ -38,8 +35,6 @@ pub struct PublishOp {
     pub external_id: Option<String>,
     pub name: String,
     pub children: Vec<DesiredNode>,
-    /// Set for library targets: the hash of `children`, saved once they are written.
-    pub library_hash: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -149,99 +144,12 @@ fn folder_children(conn: &Connection, folder_id: i64) -> Result<Vec<DesiredNode>
     Ok(nodes)
 }
 
-/// The whole library as one tree: every top-level folder, then the Unfiled bookmarks.
-pub fn library_children(conn: &Connection) -> Result<Vec<DesiredNode>> {
-    let mut nodes = Vec::new();
-
-    let mut stmt = conn
-        .prepare("SELECT id, name FROM folders WHERE parent_id IS NULL ORDER BY position, name;")?;
-    let folders = stmt
-        .query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>>>()?;
-    for (id, name) in folders {
-        nodes.push(DesiredNode::Folder {
-            name,
-            children: folder_children(conn, id)?,
-        });
-    }
-
-    let mut stmt = conn.prepare(
-        "SELECT name, link FROM bookmarks
-         WHERE folder_id IS NULL AND deleted_at IS NULL ORDER BY name, id;",
-    )?;
-    let urls = stmt
-        .query_map([], |row| {
-            Ok(DesiredNode::Url {
-                title: row.get(0)?,
-                url: row.get(1)?,
-            })
-        })?
-        .collect::<Result<Vec<_>>>()?;
-    nodes.extend(urls);
-
-    Ok(nodes)
-}
-
-/// Folder and bookmark timestamps miss some library changes (deleting a top-level folder
-/// touches nothing), so library targets compare the hash of the tree instead. The hash is
-/// stored, so it is MD5 over a fixed byte layout: std's hashers may change between Rust versions.
-pub fn tree_hash(nodes: &[DesiredNode]) -> String {
-    let mut hasher = Md5::new();
-    hasher.update((nodes.len() as u64).to_le_bytes());
-    for node in nodes {
-        feed_node(node, &mut hasher);
-    }
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-fn feed_node(node: &DesiredNode, hasher: &mut Md5) {
-    match node {
-        DesiredNode::Folder { name, children } => {
-            hasher.update([0u8]);
-            feed_str(name, hasher);
-            hasher.update((children.len() as u64).to_le_bytes());
-            for child in children {
-                feed_node(child, hasher);
-            }
-        }
-        DesiredNode::Url { title, url } => {
-            hasher.update([1u8]);
-            feed_str(title, hasher);
-            feed_str(url, hasher);
-        }
-    }
-}
-
-fn feed_str(text: &str, hasher: &mut Md5) {
-    hasher.update((text.len() as u64).to_le_bytes());
-    hasher.update(text.as_bytes());
-}
-
-pub fn library_hash(conn: &Connection) -> Result<String> {
-    Ok(tree_hash(&library_children(conn)?))
-}
-
-pub fn is_library_out_of_date(
-    last_pushed_at: Option<i64>,
-    pushed_hash: Option<&str>,
-    library_hash: &str,
-) -> bool {
-    last_pushed_at.is_none() || pushed_hash != Some(library_hash)
-}
-
 pub fn build_plan(conn: &Connection, source_id: i64) -> Result<Plan> {
     let subtree = subtree_updated_at(conn)?;
     let mut plan = Plan::default();
 
     let mut stmt = conn.prepare(
-        "SELECT t.id, t.folder_id, t.state, t.external_id, t.last_pushed_at, f.name,
-                t.kind, t.pushed_hash
+        "SELECT t.id, t.folder_id, t.state, t.external_id, t.last_pushed_at, f.name
          FROM folder_targets t
          LEFT JOIN folders f ON f.id = t.folder_id
          WHERE t.source_id = ?1
@@ -256,34 +164,11 @@ pub fn build_plan(conn: &Connection, source_id: i64) -> Result<Plan> {
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<i64>>(4)?,
                 row.get::<_, Option<String>>(5)?,
-                row.get::<_, TargetKind>(6)?,
-                row.get::<_, Option<String>>(7)?,
             ))
         })?
         .collect::<Result<Vec<_>>>()?;
 
-    for (target_id, folder_id, state, external_id, last_pushed_at, name, kind, pushed_hash) in
-        targets
-    {
-        if kind == TargetKind::Library {
-            if state == TargetState::Active {
-                let children = library_children(conn)?;
-                let hash = tree_hash(&children);
-                if is_library_out_of_date(last_pushed_at, pushed_hash.as_deref(), &hash) {
-                    plan.publish.push(PublishOp {
-                        target_id,
-                        external_id,
-                        name: LIBRARY_FOLDER_NAME.to_string(),
-                        children,
-                        library_hash: Some(hash),
-                    });
-                }
-            } else if let Some(external_id) = external_id {
-                plan.remove_ids.push(external_id);
-            }
-            continue;
-        }
-
+    for (target_id, folder_id, state, external_id, last_pushed_at, name) in targets {
         match (folder_id, name) {
             (Some(folder_id), Some(name)) if state == TargetState::Active => {
                 let newest = subtree.get(&folder_id).copied().unwrap_or(0);
@@ -293,7 +178,6 @@ pub fn build_plan(conn: &Connection, source_id: i64) -> Result<Plan> {
                         external_id,
                         name,
                         children: folder_children(conn, folder_id)?,
-                        library_hash: None,
                     });
                 }
             }
@@ -387,19 +271,9 @@ fn record_applied(
         )?;
     }
 
-    for op in &plan.publish {
-        if let Some(hash) = &op.library_hash {
-            tx.execute(
-                "UPDATE folder_targets SET pushed_hash = ?1 WHERE id = ?2;",
-                params![hash, op.target_id],
-            )?;
-        }
-    }
-
     tx.execute(
         "DELETE FROM folder_targets
-         WHERE source_id = ?1
-           AND ((folder_id IS NULL AND kind = 'folder') OR state = 'remove');",
+         WHERE source_id = ?1 AND (folder_id IS NULL OR state = 'remove');",
         params![source_id],
     )?;
 
@@ -522,38 +396,6 @@ pub fn apply_all(conn: &mut Connection) -> WriteBackSummary {
 mod tests {
     use super::*;
 
-    #[test]
-    fn tree_hash_is_stable_and_sensitive_to_every_field() {
-        let url = |title: &str, url: &str| DesiredNode::Url {
-            title: title.to_string(),
-            url: url.to_string(),
-        };
-        let tree = |name: &str, child: DesiredNode| {
-            vec![DesiredNode::Folder {
-                name: name.to_string(),
-                children: vec![child],
-            }]
-        };
-
-        // Stored in the database, so this value must never change between builds.
-        assert_eq!(
-            tree_hash(&tree("a", url("t", "u"))),
-            "6416f9ac8fa66fd2cf96ebc9e04f4ed6"
-        );
-        assert_ne!(
-            tree_hash(&tree("a", url("t", "u"))),
-            tree_hash(&tree("b", url("t", "u")))
-        );
-        assert_ne!(
-            tree_hash(&tree("a", url("t", "u"))),
-            tree_hash(&tree("a", url("t", "v")))
-        );
-        // Field boundaries are length-prefixed, so moving a character between fields differs.
-        assert_ne!(
-            tree_hash(&tree("a", url("tx", "u"))),
-            tree_hash(&tree("a", url("t", "xu")))
-        );
-    }
     use crate::db;
 
     fn database() -> Connection {
@@ -692,91 +534,5 @@ mod tests {
             .query_row("SELECT present, pending_delete FROM bookmark_sources WHERE external_id = 'g-bookmark'", [], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap();
         assert_eq!((present, pending), (0, 0));
-    }
-
-    #[test]
-    fn library_target_publishes_every_folder_and_unfiled_until_pushed() {
-        let mut conn = database();
-        conn.execute("INSERT INTO folders (id, name, position, created_at, updated_at) VALUES (1, 'Work', 1, 0, 0)", []).unwrap();
-        conn.execute("INSERT INTO folders (id, name, position, created_at, updated_at) VALUES (2, 'Home', 0, 0, 0)", []).unwrap();
-        conn.execute("INSERT INTO bookmarks (id, name, link, description, folder_id) VALUES (1, 'W', 'https://w.example', '', 1)", []).unwrap();
-        conn.execute("INSERT INTO bookmarks (id, name, link, description) VALUES (2, 'Loose', 'https://loose.example', '')", []).unwrap();
-        conn.execute("INSERT INTO folder_targets (id, folder_id, source_id, kind) VALUES (1, NULL, 1, 'library')", []).unwrap();
-
-        let plan = build_plan(&conn, 1).unwrap();
-        assert!(plan.remove_ids.is_empty());
-        assert_eq!(plan.publish.len(), 1);
-        let op = &plan.publish[0];
-        assert_eq!(op.name, LIBRARY_FOLDER_NAME);
-        assert_eq!(
-            op.children,
-            vec![
-                DesiredNode::Folder {
-                    name: "Home".into(),
-                    children: vec![],
-                },
-                DesiredNode::Folder {
-                    name: "Work".into(),
-                    children: vec![DesiredNode::Url {
-                        title: "W".into(),
-                        url: "https://w.example".into()
-                    }],
-                },
-                DesiredNode::Url {
-                    title: "Loose".into(),
-                    url: "https://loose.example".into()
-                },
-            ]
-        );
-
-        let applied = Applied {
-            folder_ids: vec![(1, "lib-guid".into())],
-        };
-        record_applied(&mut conn, 1, &plan, &applied, 500).unwrap();
-        assert!(build_plan(&conn, 1).unwrap().is_empty());
-
-        // Deleting a top-level folder touches no timestamp, but changes the hash.
-        conn.execute("DELETE FROM folders WHERE id = 2", [])
-            .unwrap();
-        let plan = build_plan(&conn, 1).unwrap();
-        assert_eq!(plan.publish.len(), 1);
-        assert_eq!(plan.publish[0].external_id.as_deref(), Some("lib-guid"));
-    }
-
-    #[test]
-    fn removed_library_target_unpublishes_and_is_deleted() {
-        let mut conn = database();
-        conn.execute("INSERT INTO folder_targets (id, folder_id, source_id, kind, state, external_id) VALUES (1, NULL, 1, 'library', 'remove', 'lib-guid')", []).unwrap();
-
-        let plan = build_plan(&conn, 1).unwrap();
-        assert_eq!(plan.remove_ids, vec!["lib-guid"]);
-        assert!(plan.publish.is_empty());
-
-        record_applied(&mut conn, 1, &plan, &Applied::default(), 500).unwrap();
-        let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM folder_targets", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(count, 0);
-    }
-
-    #[test]
-    fn record_applied_keeps_active_library_targets() {
-        let mut conn = database();
-        conn.execute("INSERT INTO folder_targets (id, folder_id, source_id, kind) VALUES (1, NULL, 1, 'library')", []).unwrap();
-        let plan = build_plan(&conn, 1).unwrap();
-        let applied = Applied {
-            folder_ids: vec![(1, "lib-guid".into())],
-        };
-        record_applied(&mut conn, 1, &plan, &applied, 500).unwrap();
-
-        let (external_id, hash): (String, Option<String>) = conn
-            .query_row(
-                "SELECT external_id, pushed_hash FROM folder_targets WHERE id = 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(external_id, "lib-guid");
-        assert_eq!(hash, Some(library_hash(&conn).unwrap()));
     }
 }

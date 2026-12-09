@@ -121,12 +121,6 @@ export const setFolderTargets = (folderId, sourceIds) =>
     await loadSources();
   });
 
-export const setLibraryTargets = (sourceIds) =>
-  runAction('Could not update browsers for the library', async () => {
-    await invoke('set_library_targets', { sourceIds });
-    await loadSources();
-  });
-
 export const moveBookmark = (bookmarkId, folderId) =>
   runAction('Could not move bookmark', async () => {
     await invoke('move_bookmark', { bookmarkId, folderId });

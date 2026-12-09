@@ -52,6 +52,7 @@ fn migrations() -> Vec<Migration> {
         migration_005_library_targets,
         migration_006_drop_relevant,
         migration_007_unique_url_key,
+        migration_008_drop_folder_import_and_library_targets,
     ]
 }
 
@@ -268,6 +269,22 @@ fn migration_007_unique_url_key(tx: &rusqlite::Transaction) -> Result<()> {
     )
 }
 
+/// Migrations 004 and 005 added browser-folder import and whole-library publishing. Both were
+/// dropped before release, but they may already have run on a development library, so their
+/// numbers stay and this migration removes what they left. Folders already made by the import
+/// stay as ordinary folders. A library folder already written to a browser is left in that
+/// browser; only the app stops managing it.
+fn migration_008_drop_folder_import_and_library_targets(tx: &rusqlite::Transaction) -> Result<()> {
+    tx.execute_batch(
+        "DROP TABLE folder_imports;
+         DELETE FROM folder_targets WHERE kind = 'library';
+         DROP INDEX idx_folder_targets_library;
+         ALTER TABLE folder_targets DROP COLUMN kind;
+         ALTER TABLE folder_targets DROP COLUMN pushed_hash;
+         ALTER TABLE bookmarks DROP COLUMN folder_assigned;",
+    )
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AddOutcome {
@@ -284,13 +301,6 @@ pub enum TargetState {
     Remove,
 }
 
-/// `folder_targets.kind`: one top-level folder, or the whole library as one folder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TargetKind {
-    Folder,
-    Library,
-}
-
 impl FromSql for TargetState {
     fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
         match value.as_str()? {
@@ -298,18 +308,6 @@ impl FromSql for TargetState {
             "remove" => Ok(TargetState::Remove),
             other => Err(FromSqlError::Other(
                 format!("unknown target state {other:?}").into(),
-            )),
-        }
-    }
-}
-
-impl FromSql for TargetKind {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        match value.as_str()? {
-            "folder" => Ok(TargetKind::Folder),
-            "library" => Ok(TargetKind::Library),
-            other => Err(FromSqlError::Other(
-                format!("unknown target kind {other:?}").into(),
             )),
         }
     }
@@ -368,7 +366,7 @@ pub fn add_or_restore_bookmark(
             tx.execute(
                 "UPDATE bookmarks
                  SET deleted_at = NULL, name = ?1, link = ?2, description = ?3,
-                     folder_id = ?4, folder_assigned = 1, created_at = ?5, updated_at = ?5
+                     folder_id = ?4, created_at = ?5, updated_at = ?5
                  WHERE id = ?6;",
                 params![name, link, description, folder_id, now, id],
             )?;
@@ -380,8 +378,8 @@ pub fn add_or_restore_bookmark(
         }
         None => {
             tx.execute(
-                "INSERT INTO bookmarks (name, link, description, folder_id, folder_assigned, url_key, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?6);",
+                "INSERT INTO bookmarks (name, link, description, folder_id, url_key, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6);",
                 params![name, link, description, folder_id, key, now],
             )?;
             (tx.last_insert_rowid(), AddOutcome::Added)
@@ -870,9 +868,9 @@ mod tests {
                VALUES (1, 1, 'x1', 'old', '', 0, 1), (3, 1, 'x3', 'twin', '', 0, 0);",
         )
         .unwrap();
-        conn.pragma_update(None, "user_version", latest_version() - 1)
-            .unwrap();
-        migrate(&mut conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        migration_007_unique_url_key(&tx).unwrap();
+        tx.commit().unwrap();
 
         let rows: Vec<(i64, String, Option<i64>)> = conn
             .prepare("SELECT id, description, folder_id FROM bookmarks ORDER BY id")
@@ -901,5 +899,57 @@ mod tests {
             [],
         );
         assert!(again.is_err());
+    }
+
+    #[test]
+    fn migration_008_removes_import_and_library_schema_but_keeps_folder_targets() {
+        let mut conn = migrated_database();
+        let has_column = |conn: &Connection, table: &str, column: &str| -> bool {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2);",
+                params![table, column],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert!(!has_column(&conn, "bookmarks", "folder_assigned"));
+        assert!(!has_column(&conn, "folder_targets", "kind"));
+        assert!(!has_column(&conn, "folder_targets", "pushed_hash"));
+        let table_left: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'folder_imports');",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!table_left);
+
+        // A library as left by 004 and 005: one library target and one folder target.
+        conn.execute_batch(
+            "ALTER TABLE folder_targets ADD COLUMN kind TEXT NOT NULL DEFAULT 'folder';
+             ALTER TABLE folder_targets ADD COLUMN pushed_hash TEXT;
+             CREATE UNIQUE INDEX idx_folder_targets_library ON folder_targets(source_id)
+               WHERE kind = 'library';
+             CREATE TABLE folder_imports (path_key TEXT PRIMARY KEY, folder_id INTEGER);
+             ALTER TABLE bookmarks ADD COLUMN folder_assigned INTEGER NOT NULL DEFAULT 0;
+             INSERT INTO folders (id, name, created_at, updated_at) VALUES (1, 'Work', 0, 0);
+             INSERT INTO sources (id, path, family, browser, profile) VALUES (1, 'p', 'chromium', 'Chrome', 'Default');
+             INSERT INTO folder_targets (folder_id, source_id, kind) VALUES (NULL, 1, 'library');
+             INSERT INTO folder_targets (folder_id, source_id, kind) VALUES (1, 1, 'folder');",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", latest_version() - 1)
+            .unwrap();
+        migrate(&mut conn).unwrap();
+
+        let targets: Vec<Option<i64>> = conn
+            .prepare("SELECT folder_id FROM folder_targets")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_>>()
+            .unwrap();
+        assert_eq!(targets, vec![Some(1)]);
+        assert!(!has_column(&conn, "folder_targets", "kind"));
     }
 }

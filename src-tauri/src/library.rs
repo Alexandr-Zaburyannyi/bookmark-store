@@ -137,7 +137,7 @@ pub fn move_bookmark(
     let old_folder_id = row.ok_or_else(|| MISSING_BOOKMARK.to_string())?;
 
     tx.execute(
-        "UPDATE bookmarks SET folder_id = ?1, folder_assigned = 1, updated_at = ?2 WHERE id = ?3;",
+        "UPDATE bookmarks SET folder_id = ?1, updated_at = ?2 WHERE id = ?3;",
         params![folder_id, now, bookmark_id],
     )
     .map_err(db_error)?;
@@ -220,21 +220,16 @@ pub fn delete_bookmark(conn: &mut Connection, bookmark_id: i64, now: i64) -> Res
     Ok(changed)
 }
 
-/// The targets of one top-level folder, or of the whole library when `folder_id` is None.
-fn targets(tx: &Transaction, folder_id: Option<i64>) -> Result<Vec<Target>, String> {
-    let kind = if folder_id.is_some() {
-        "folder"
-    } else {
-        "library"
-    };
+/// The browser targets of one top-level folder.
+fn targets(tx: &Transaction, folder_id: i64) -> Result<Vec<Target>, String> {
     let mut stmt = tx
         .prepare(
             "SELECT id, source_id, external_id FROM folder_targets
-             WHERE folder_id IS ?1 AND kind = ?2;",
+             WHERE folder_id = ?1;",
         )
         .map_err(db_error)?;
     let rows = stmt
-        .query_map(params![folder_id, kind], |row| {
+        .query_map(params![folder_id], |row| {
             Ok(Target {
                 id: row.get(0)?,
                 source_id: row.get(1)?,
@@ -294,26 +289,7 @@ pub fn set_folder_targets(
         .map_err(db_error)?;
     }
 
-    let existing = targets(&tx, Some(folder_id))?;
-    retire_unchosen(&tx, existing, source_ids)?;
-    tx.commit().map_err(db_error)
-}
-
-/// Chooses the browser profiles that get the whole library as one folder.
-pub fn set_library_targets(conn: &mut Connection, source_ids: &[i64]) -> Result<(), String> {
-    let tx = conn.transaction().map_err(db_error)?;
-
-    for source_id in source_ids {
-        tx.execute(
-            "INSERT INTO folder_targets (folder_id, source_id, kind, state)
-             VALUES (NULL, ?1, 'library', 'active')
-             ON CONFLICT(source_id) WHERE kind = 'library' DO UPDATE SET state = 'active';",
-            params![source_id],
-        )
-        .map_err(db_error)?;
-    }
-
-    let existing = targets(&tx, None)?;
+    let existing = targets(&tx, folder_id)?;
     retire_unchosen(&tx, existing, source_ids)?;
     tx.commit().map_err(db_error)
 }
@@ -578,27 +554,5 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(remaining, vec![(2, "remove".to_string())]);
-    }
-
-    #[test]
-    fn library_targets_are_chosen_per_browser() {
-        let mut conn = database();
-        add_source(&conn, 1);
-
-        set_library_targets(&mut conn, &[1]).unwrap();
-        let kind: String = conn
-            .query_row(
-                "SELECT kind FROM folder_targets WHERE source_id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(kind, "library");
-
-        set_library_targets(&mut conn, &[]).unwrap();
-        let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM folder_targets", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(count, 0);
     }
 }
