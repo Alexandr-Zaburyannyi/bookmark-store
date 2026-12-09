@@ -205,7 +205,7 @@ const BookmarksList = ({ bookmarks }) => {
                 flex: 1,
                 minWidth: 0,
                 minHeight: 0,
-                overflow: 'hidden',
+                overflowY: 'auto',
               }}
             >
               <Group

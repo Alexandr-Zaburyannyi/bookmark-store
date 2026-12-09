@@ -444,7 +444,6 @@ fn pending_count(
                 is_library_out_of_date(last_pushed_at, pushed_hash.as_deref(), library_hash)
             }
             None => true,
-            Some(_) if state == "remove" => true,
             Some(id) => is_out_of_date(last_pushed_at, subtree.get(&id).copied().unwrap_or(0)),
         };
         if pending {

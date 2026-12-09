@@ -1,10 +1,10 @@
 use super::{chromium_write, firefox_write, writable, FailedSource};
 use crate::url_key::now_ms;
+use md5::{Digest, Md5};
 use rusqlite::{params, Connection, Result};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -184,11 +184,42 @@ pub fn library_children(conn: &Connection) -> Result<Vec<DesiredNode>> {
 }
 
 /// Folder and bookmark timestamps miss some library changes (deleting a top-level folder
-/// touches nothing), so library targets compare the hash of the tree instead.
+/// touches nothing), so library targets compare the hash of the tree instead. The hash is
+/// stored, so it is MD5 over a fixed byte layout: std's hashers may change between Rust versions.
 pub fn tree_hash(nodes: &[DesiredNode]) -> String {
-    let mut hasher = DefaultHasher::new();
-    nodes.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    let mut hasher = Md5::new();
+    hasher.update((nodes.len() as u64).to_le_bytes());
+    for node in nodes {
+        feed_node(node, &mut hasher);
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn feed_node(node: &DesiredNode, hasher: &mut Md5) {
+    match node {
+        DesiredNode::Folder { name, children } => {
+            hasher.update([0u8]);
+            feed_str(name, hasher);
+            hasher.update((children.len() as u64).to_le_bytes());
+            for child in children {
+                feed_node(child, hasher);
+            }
+        }
+        DesiredNode::Url { title, url } => {
+            hasher.update([1u8]);
+            feed_str(title, hasher);
+            feed_str(url, hasher);
+        }
+    }
+}
+
+fn feed_str(text: &str, hasher: &mut Md5) {
+    hasher.update((text.len() as u64).to_le_bytes());
+    hasher.update(text.as_bytes());
 }
 
 pub fn library_hash(conn: &Connection) -> Result<String> {
@@ -489,6 +520,39 @@ pub fn apply_all(conn: &mut Connection) -> WriteBackSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_hash_is_stable_and_sensitive_to_every_field() {
+        let url = |title: &str, url: &str| DesiredNode::Url {
+            title: title.to_string(),
+            url: url.to_string(),
+        };
+        let tree = |name: &str, child: DesiredNode| {
+            vec![DesiredNode::Folder {
+                name: name.to_string(),
+                children: vec![child],
+            }]
+        };
+
+        // Stored in the database, so this value must never change between builds.
+        assert_eq!(
+            tree_hash(&tree("a", url("t", "u"))),
+            "6416f9ac8fa66fd2cf96ebc9e04f4ed6"
+        );
+        assert_ne!(
+            tree_hash(&tree("a", url("t", "u"))),
+            tree_hash(&tree("b", url("t", "u")))
+        );
+        assert_ne!(
+            tree_hash(&tree("a", url("t", "u"))),
+            tree_hash(&tree("a", url("t", "v")))
+        );
+        // Field boundaries are length-prefixed, so moving a character between fields differs.
+        assert_ne!(
+            tree_hash(&tree("a", url("tx", "u"))),
+            tree_hash(&tree("a", url("t", "xu")))
+        );
+    }
     use crate::db;
 
     fn database() -> Connection {

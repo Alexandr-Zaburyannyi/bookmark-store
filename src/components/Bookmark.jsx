@@ -94,9 +94,10 @@ const BookmarkPage = () => {
   }, [folderBookmarks, statusFilter]);
 
   const totalItems = filteredBookmarks.length;
+  // Columns that fit at least COLUMN_WIDTH each: n cards take n * width + (n - 1) gaps.
   const columns = Math.min(
     MAX_COLUMNS,
-    Math.max(1, Math.floor(gridWidth / COLUMN_WIDTH))
+    Math.max(1, Math.floor((gridWidth + GRID_GAP) / (COLUMN_WIDTH + GRID_GAP)))
   );
   // Rows that fit: each card and the gap under it take one pitch, the last row's gap is not
   // needed, so the gap is added back before dividing.
@@ -162,6 +163,8 @@ const BookmarkPage = () => {
             flexShrink: 1,
             minHeight: 0,
             overflowY: 'auto',
+            // Margin sits outside the measured box, so it never counts toward the rows.
+            marginBottom: 'var(--mantine-spacing-sm)',
           }}
         >
           {totalItems === 0 ? (
@@ -178,7 +181,6 @@ const BookmarkPage = () => {
             <SimpleGrid
               cols={columns}
               spacing={GRID_GAP}
-              mb='sm'
             >
               <BookmarksList bookmarks={currentBookmarks} />
             </SimpleGrid>
