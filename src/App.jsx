@@ -54,7 +54,12 @@ const App = () => {
         justify='space-evenly'
         align='center'
       >
-        <Title order={2}>Welcome to your bookmark store!</Title>
+        <Title
+          order={2}
+          style={{ whiteSpace: 'nowrap' }}
+        >
+          Welcome to your bookmark store!
+        </Title>
         {memoizedButtons}
       </Flex>
     ),
