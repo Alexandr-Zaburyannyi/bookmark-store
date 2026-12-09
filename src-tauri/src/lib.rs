@@ -82,9 +82,6 @@ fn restore_bookmark(bookmark_id: i64) -> Result<String, String> {
     {
         db::RestoreOutcome::Restored(name) => Ok(name),
         db::RestoreOutcome::NotDeleted => Err("This bookmark is not in Removed".to_string()),
-        db::RestoreOutcome::Duplicate => {
-            Err("A saved bookmark already has this link, so this one cannot come back".to_string())
-        }
     }
 }
 

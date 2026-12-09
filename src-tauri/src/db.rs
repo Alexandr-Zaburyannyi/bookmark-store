@@ -51,6 +51,7 @@ fn migrations() -> Vec<Migration> {
         migration_004_folder_imports,
         migration_005_library_targets,
         migration_006_drop_relevant,
+        migration_007_unique_url_key,
     ]
 }
 
@@ -220,6 +221,53 @@ fn migration_006_drop_relevant(tx: &rusqlite::Transaction) -> Result<()> {
     tx.execute_batch("ALTER TABLE bookmarks DROP COLUMN relevant;")
 }
 
+/// Sync and adding both look a bookmark up by `url_key`, so one row per key is the rule. Rows
+/// that predate it (migration 001 keyed every old link at once) could share a key, and then
+/// sync attached browser copies to one of them while the rest stayed as stray duplicates.
+/// This merges each group into one row, preferring a live row, then the lowest id: browser
+/// copies move to it, and it takes a description or folder the others had when it has none.
+/// The unique index keeps the rule from here on.
+fn migration_007_unique_url_key(tx: &rusqlite::Transaction) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TEMP TABLE duplicate_rows AS
+           SELECT b.id AS duplicate_id,
+                  (SELECT k.id FROM bookmarks k
+                    WHERE k.url_key = b.url_key
+                    ORDER BY k.deleted_at IS NOT NULL, k.id LIMIT 1) AS keep_id
+             FROM bookmarks b
+            WHERE b.url_key IS NOT NULL;
+         DELETE FROM duplicate_rows WHERE duplicate_id = keep_id;
+
+         UPDATE bookmarks SET
+           description = COALESCE(
+             NULLIF(description, ''),
+             (SELECT d.description FROM bookmarks d
+                JOIN duplicate_rows m ON m.duplicate_id = d.id
+               WHERE m.keep_id = bookmarks.id AND d.description <> ''
+               ORDER BY d.id LIMIT 1),
+             description),
+           folder_id = COALESCE(
+             folder_id,
+             (SELECT d.folder_id FROM bookmarks d
+                JOIN duplicate_rows m ON m.duplicate_id = d.id
+               WHERE m.keep_id = bookmarks.id AND d.folder_id IS NOT NULL
+               ORDER BY d.id LIMIT 1))
+         WHERE id IN (SELECT keep_id FROM duplicate_rows);
+
+         UPDATE bookmark_sources
+            SET bookmark_id = (SELECT keep_id FROM duplicate_rows WHERE duplicate_id = bookmark_id)
+          WHERE bookmark_id IN (SELECT duplicate_id FROM duplicate_rows);
+         UPDATE bookmark_sources SET pending_delete = 0
+          WHERE bookmark_id IN (SELECT id FROM bookmarks WHERE deleted_at IS NULL);
+
+         DELETE FROM bookmarks WHERE id IN (SELECT duplicate_id FROM duplicate_rows);
+         DROP TABLE duplicate_rows;
+
+         DROP INDEX idx_bookmarks_url_key;
+         CREATE UNIQUE INDEX idx_bookmarks_url_key ON bookmarks(url_key);",
+    )
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AddOutcome {
@@ -349,7 +397,6 @@ pub fn add_or_restore_bookmark(
 pub enum RestoreOutcome {
     Restored(String),
     NotDeleted,
-    Duplicate,
 }
 
 /// Undoes a delete made in the app. Cancelling the pending delete keeps browsers that still
@@ -357,27 +404,16 @@ pub enum RestoreOutcome {
 pub fn restore_bookmark(conn: &mut Connection, id: i64, now: i64) -> Result<RestoreOutcome> {
     let tx = conn.transaction()?;
 
-    let deleted: Option<(String, String, Option<i64>)> = tx
+    let deleted: Option<(String, Option<i64>)> = tx
         .query_row(
-            "SELECT name, url_key, folder_id FROM bookmarks WHERE id = ?1 AND deleted_at IS NOT NULL;",
+            "SELECT name, folder_id FROM bookmarks WHERE id = ?1 AND deleted_at IS NOT NULL;",
             params![id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some((name, key, folder_id)) = deleted else {
+    let Some((name, folder_id)) = deleted else {
         return Ok(RestoreOutcome::NotDeleted);
     };
-
-    let live_twin: Option<i64> = tx
-        .query_row(
-            "SELECT id FROM bookmarks WHERE url_key = ?1 AND deleted_at IS NULL AND id != ?2 LIMIT 1;",
-            params![key, id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if live_twin.is_some() {
-        return Ok(RestoreOutcome::Duplicate);
-    }
 
     tx.execute(
         "UPDATE bookmarks SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2;",
@@ -655,39 +691,6 @@ mod tests {
     }
 
     #[test]
-    fn restoring_is_refused_when_a_live_bookmark_has_the_same_link() {
-        let mut conn = migrated_database();
-
-        let (id, _, _) =
-            add_or_restore_bookmark(&mut conn, "Old", "https://a.com", "", None, 100).unwrap();
-        conn.execute(
-            "UPDATE bookmarks SET deleted_at = 150 WHERE id = ?1",
-            params![id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO bookmarks (name, link, description, folder_id, folder_assigned, url_key, created_at, updated_at)
-             VALUES ('Live', 'https://a.com', '', NULL, 1, 'https://a.com/', 200, 200)",
-            [],
-        )
-        .unwrap();
-
-        assert_eq!(
-            restore_bookmark(&mut conn, id, 300).unwrap(),
-            RestoreOutcome::Duplicate
-        );
-
-        let deleted_at: Option<i64> = conn
-            .query_row(
-                "SELECT deleted_at FROM bookmarks WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(deleted_at, Some(150));
-    }
-
-    #[test]
     fn restoring_a_live_bookmark_does_nothing() {
         let mut conn = migrated_database();
 
@@ -843,5 +846,60 @@ mod tests {
         conn.pragma_update(None, "user_version", latest_version())
             .unwrap();
         assert_eq!(back_up_before_migrating(&conn, &dir).unwrap(), None);
+    }
+
+    #[test]
+    fn duplicate_rows_are_merged_and_the_key_becomes_unique() {
+        let mut conn = migrated_database();
+        // Back to the shape before 007: a plain index that lets duplicates in.
+        conn.execute_batch(
+            "DROP INDEX idx_bookmarks_url_key;
+             CREATE INDEX idx_bookmarks_url_key ON bookmarks(url_key);",
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders (id, name, created_at, updated_at) VALUES (1, 'Work', 0, 0);
+             INSERT INTO sources (id, path, family, browser, profile) VALUES (1, 'p', 'chromium', 'Chrome', 'Default');
+             -- 1 is deleted, 2 and 3 are live: 2 stays; it takes 3's description and folder.
+             INSERT INTO bookmarks (id, name, link, description, url_key, deleted_at, folder_id, created_at, updated_at)
+               VALUES (1, 'old', 'https://a.com', '', 'https://a.com/', 5, NULL, 0, 0),
+                      (2, 'live', 'https://a.com', '', 'https://a.com/', NULL, NULL, 0, 0),
+                      (3, 'twin', 'https://A.com', 'notes', 'https://a.com/', NULL, 1, 0, 0),
+                      (4, 'other', 'https://b.com', '', 'https://b.com/', NULL, NULL, 0, 0);
+             INSERT INTO bookmark_sources (bookmark_id, source_id, external_id, title, folder_path, last_seen_at, pending_delete)
+               VALUES (1, 1, 'x1', 'old', '', 0, 1), (3, 1, 'x3', 'twin', '', 0, 0);",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", latest_version() - 1)
+            .unwrap();
+        migrate(&mut conn).unwrap();
+
+        let rows: Vec<(i64, String, Option<i64>)> = conn
+            .prepare("SELECT id, description, folder_id FROM bookmarks ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![(2, "notes".to_string(), Some(1)), (4, String::new(), None)]
+        );
+        let sources: Vec<(i64, i64)> = conn
+            .prepare(
+                "SELECT bookmark_id, pending_delete FROM bookmark_sources ORDER BY external_id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_>>()
+            .unwrap();
+        assert_eq!(sources, vec![(2, 0), (2, 0)]);
+        let again = conn.execute(
+            "INSERT INTO bookmarks (name, link, description, url_key, created_at, updated_at)
+             VALUES ('x', 'https://b.com', '', 'https://b.com/', 0, 0)",
+            [],
+        );
+        assert!(again.is_err());
     }
 }
